@@ -229,5 +229,18 @@ test('protectResponse checks existing Response through the Wasm guard and fails 
     const consumed = new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } });
     await consumed.text();
     await refusal(await protectResponse(envBinding, { contract: 'sample.customers', context: context(), response: consumed }), 503);
+
+    // Cloned oversized Response returns 403 immediately even while original remains unread
+    const originalOversized = new Response('x'.repeat(262_145), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const clonedOut = await protectResponse(envBinding, {
+      contract: 'sample.customers',
+      context: context(),
+      response: originalOversized.clone(),
+    });
+    assert.equal(clonedOut.status, 403);
+    await originalOversized.body?.cancel();
   } finally { await mf.dispose(); }
 });

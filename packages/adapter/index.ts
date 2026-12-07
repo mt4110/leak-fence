@@ -44,7 +44,8 @@ async function readBoundedBytes(response: Response, limit: number): Promise<Uint
       if (done) break;
       if (!value) continue;
       if (total + value.byteLength > limit) {
-        await reader.cancel().catch(() => {});
+        // Do not await tee branch cancellation, which stalls if a cloned peer remains unread.
+        void reader.cancel().catch(() => {});
         return null;
       }
       chunks.push(value);
