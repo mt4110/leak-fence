@@ -15,8 +15,96 @@ export interface DisclosureRequest {
   response_body: string;
 }
 
+export interface ProtectedResponseRequest {
+  contract: string;
+  context: Authority;
+  response: Response;
+}
+
 export interface GuardBinding {
   fetch(request: Request): Promise<Response>;
+}
+
+const MAX_RESPONSE_BYTES = 262_144;
+
+function isJsonContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+async function readBoundedBytes(response: Response, limit: number): Promise<Uint8Array | null> {
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > limit) {
+        // Do not await tee branch cancellation, which stalls if a cloned peer remains unread.
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+/** Wrap an existing 200 application/json Response through LeakFence.
+ * Non-200, compressed, non-JSON, already-consumed, or unreadable responses fail closed
+ * without forwarding the original Response body or headers.
+ * Handle explicit application errors (e.g. 401/403/404) before calling protectResponse.
+ */
+export async function protectResponse(
+  binding: GuardBinding,
+  request: ProtectedResponseRequest,
+): Promise<Response> {
+  try {
+    if (!request || typeof request !== 'object' || !validId(request.contract)) {
+      return stop(503, 'integration_unavailable');
+    }
+    const authority = snapshot(request.context);
+    if (!binding || typeof binding.fetch !== 'function') {
+      return stop(503, 'guard_unavailable');
+    }
+    const res = request.response;
+    if (!(res instanceof Response) || res.bodyUsed || res.status !== 200) {
+      return stop(503, 'integration_unavailable');
+    }
+    if (res.headers.get('Content-Encoding') !== null || !isJsonContentType(res.headers.get('Content-Type'))) {
+      return stop(503, 'integration_unavailable');
+    }
+    const bytes = await readBoundedBytes(res, MAX_RESPONSE_BYTES);
+    if (bytes === null) {
+      return stop(403, 'byte_limit');
+    }
+    let body: string;
+    try {
+      body = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      return stop(403, 'invalid_json');
+    }
+    return await protectJson(binding, {
+      contract: request.contract,
+      context: authority,
+      response_body: body,
+    });
+  } catch {
+    return stop(503, 'integration_unavailable');
+  }
 }
 
 /** Return this Response directly. An exception never falls back to the original data.

@@ -1,6 +1,9 @@
 //! Offline checks using the same validation code as the Worker. No networking,
 //! persistence, quota reservation, or response-body output.
-use leak_fence_core::{Context, MAX_BODY_BYTES, Policy, inspect, validate_policies};
+use leak_fence_core::{
+    Context, MAX_BODY_BYTES, MAX_RECORDS, Policy, inspect, valid_id, validate_policies,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -35,11 +38,254 @@ fn bounded_file(path: &str, limit: usize) -> Result<Vec<u8>, ReadFailure> {
     Ok(bytes)
 }
 
-fn policies(path: &str) -> Result<Vec<Policy>, &'static str> {
+fn policies_from(path: &str) -> Result<Vec<Policy>, &'static str> {
     let bytes = bounded_file(path, MAX_POLICIES_BYTES).map_err(|_| "policy_file")?;
-    let policies: Vec<Policy> = serde_json::from_slice(&bytes).map_err(|_| "policy_json")?;
+    serde_json::from_slice(&bytes).map_err(|_| "policy_json")
+}
+
+fn policies(path: &str) -> Result<Vec<Policy>, &'static str> {
+    let policies = policies_from(path)?;
     validate_policies(&policies).map_err(|_| "configuration")?;
     Ok(policies)
+}
+
+fn explain_policies(policies: &[Policy]) -> Option<(Option<usize>, &'static str)> {
+    if policies.is_empty() {
+        return Some((None, "empty_policies"));
+    }
+    if policies.len() > 128 {
+        return Some((None, "too_many_policies"));
+    }
+    let mut ids = BTreeSet::new();
+    let mut groups = BTreeMap::new();
+    for (idx, p) in policies.iter().enumerate() {
+        if !valid_id(&p.id) {
+            return Some((Some(idx), "invalid_contract_id"));
+        }
+        if !valid_id(&p.budget_group) {
+            return Some((Some(idx), "invalid_budget_group"));
+        }
+        if !valid_id(&p.permission) {
+            return Some((Some(idx), "invalid_permission"));
+        }
+        if !valid_id(&p.tenant_field) {
+            return Some((Some(idx), "invalid_tenant_field"));
+        }
+        if !valid_id(&p.id_field) {
+            return Some((Some(idx), "invalid_id_field"));
+        }
+        if p.tenant_field == p.id_field {
+            return Some((Some(idx), "duplicate_tenant_and_id_field"));
+        }
+        if p.fields.len() > 128 {
+            return Some((Some(idx), "too_many_fields"));
+        }
+        if !p.fields.iter().all(|s| valid_id(s)) {
+            return Some((Some(idx), "invalid_field_name"));
+        }
+        if !p.fields.contains(&p.tenant_field) {
+            return Some((Some(idx), "tenant_field_not_in_fields"));
+        }
+        if !p.fields.contains(&p.id_field) {
+            return Some((Some(idx), "id_field_not_in_fields"));
+        }
+        if !(1..=MAX_RECORDS).contains(&p.max_records) {
+            return Some((Some(idx), "invalid_max_records"));
+        }
+        if !(1..=MAX_BODY_BYTES).contains(&p.max_bytes) {
+            return Some((Some(idx), "invalid_max_bytes"));
+        }
+        if !(1..=1_000_000_000).contains(&p.daily_records) {
+            return Some((Some(idx), "invalid_daily_records"));
+        }
+        if !(1..=1_000_000_000_000).contains(&p.daily_bytes) {
+            return Some((Some(idx), "invalid_daily_bytes"));
+        }
+        if !ids.insert(&p.id) {
+            return Some((Some(idx), "duplicate_contract_id"));
+        }
+        let limits = (p.daily_records, p.daily_bytes);
+        if groups
+            .insert(&p.budget_group, limits)
+            .is_some_and(|old| old != limits)
+        {
+            return Some((Some(idx), "budget_group_limit_mismatch"));
+        }
+    }
+    None
+}
+
+fn init_policy(args: &[&str]) -> ExitCode {
+    let mut sample_path: Option<&str> = None;
+    let mut contract = "sample.resource";
+    let mut permission = "resource:read";
+    let mut tenant_field: Option<&str> = None;
+    let mut id_field: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--contract" => {
+                let Some(v) = args.get(i + 1) else {
+                    return failure("usage");
+                };
+                contract = v;
+                i += 2;
+            }
+            "--permission" => {
+                let Some(v) = args.get(i + 1) else {
+                    return failure("usage");
+                };
+                permission = v;
+                i += 2;
+            }
+            "--tenant-field" => {
+                let Some(v) = args.get(i + 1) else {
+                    return failure("usage");
+                };
+                tenant_field = Some(v);
+                i += 2;
+            }
+            "--id-field" => {
+                let Some(v) = args.get(i + 1) else {
+                    return failure("usage");
+                };
+                id_field = Some(v);
+                i += 2;
+            }
+            arg if arg.starts_with('-') => return failure("usage"),
+            arg => {
+                if sample_path.is_some() {
+                    return failure("usage");
+                }
+                sample_path = Some(arg);
+                i += 1;
+            }
+        }
+    }
+
+    let Some(sample_path) = sample_path else {
+        return failure("usage");
+    };
+    if !valid_id(contract) || !valid_id(permission) {
+        return failure("configuration");
+    }
+    let bytes = match bounded_file(sample_path, MAX_BODY_BYTES) {
+        Ok(b) => b,
+        Err(ReadFailure::Limit) => return failure("byte_limit"),
+        Err(ReadFailure::Io) => return failure("sample_file"),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return failure("sample_json"),
+    };
+    let records: Vec<&serde_json::Map<String, serde_json::Value>> = match &value {
+        serde_json::Value::Object(map) => vec![map],
+        serde_json::Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_RECORDS {
+                return failure("sample_records");
+            }
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(map) = item.as_object() else {
+                    return failure("sample_json");
+                };
+                list.push(map);
+            }
+            list
+        }
+        _ => return failure("sample_json"),
+    };
+
+    let mut fields = BTreeSet::new();
+    for map in &records {
+        for (k, v) in *map {
+            if v.is_array() || v.is_object() {
+                return failure("nested_value_not_supported");
+            }
+            if !valid_id(k) {
+                return failure("invalid_field_name");
+            }
+            fields.insert(k.clone());
+            if fields.len() > 128 {
+                return failure("too_many_fields");
+            }
+        }
+    }
+
+    let resolved_tenant = match tenant_field {
+        Some(tf) => {
+            if !valid_id(tf) || !fields.contains(tf) {
+                return failure("tenant_field_not_in_sample");
+            }
+            tf.to_string()
+        }
+        None => {
+            if fields.contains("tenant_id") {
+                "tenant_id".to_string()
+            } else if fields.contains("tenant") {
+                "tenant".to_string()
+            } else {
+                return failure("missing_tenant_field");
+            }
+        }
+    };
+    let resolved_id = match id_field {
+        Some(idf) => {
+            if !valid_id(idf) || !fields.contains(idf) {
+                return failure("id_field_not_in_sample");
+            }
+            idf.to_string()
+        }
+        None => {
+            if fields.contains("id") {
+                "id".to_string()
+            } else {
+                return failure("missing_id_field");
+            }
+        }
+    };
+    if resolved_tenant == resolved_id {
+        return failure("duplicate_tenant_and_id_field");
+    }
+
+    let budget_group = if contract.len() + "-read".len() <= 128 {
+        format!("{contract}-read")
+    } else {
+        contract.to_string()
+    };
+    let max_records = records.len().clamp(10, MAX_RECORDS);
+    let max_bytes = (bytes.len().saturating_mul(2)).clamp(4096, MAX_BODY_BYTES);
+    let daily_records = (max_records as u64).saturating_mul(10);
+    let daily_bytes = (max_bytes as u64).saturating_mul(10);
+
+    let draft = serde_json::json!([{
+        "id": contract,
+        "budget_group": budget_group,
+        "permission": permission,
+        "fields": fields.into_iter().collect::<Vec<_>>(),
+        "tenant_field": resolved_tenant,
+        "id_field": resolved_id,
+        "max_records": max_records,
+        "max_bytes": max_bytes,
+        "daily_records": daily_records,
+        "daily_bytes": daily_bytes,
+    }]);
+
+    let Ok(parsed) = serde_json::from_value::<Vec<Policy>>(draft.clone()) else {
+        return failure("configuration");
+    };
+    if validate_policies(&parsed).is_err() {
+        return failure("configuration");
+    }
+    let Ok(pretty) = serde_json::to_string_pretty(&draft) else {
+        return failure("configuration");
+    };
+    let mut stdout = io::stdout().lock();
+    if writeln!(stdout, "{pretty}").is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn output(value: serde_json::Value, code: u8) -> ExitCode {
@@ -122,7 +368,8 @@ fn main() -> ExitCode {
     {
         [] | ["help" | "--help" | "-h"] => {
             let text = "LeakFence: offline policy and response checks / ローカル設定・応答検査\n\
-                leak-fence check <policies.json>\n\
+                leak-fence check <policies.json> [--explain]\n\
+                leak-fence init <sample.json> [--contract <id>] [--permission <perm>] [--tenant-field <key>] [--id-field <key>]\n\
                 leak-fence inspect <policies.json> <contract> <context.json> <response.json>\n\
                 leak-fence demo\n\
                 inspect does NOT enforce or reserve daily quotas. No data is sent or saved.\n\
@@ -142,6 +389,23 @@ fn main() -> ExitCode {
             ),
             Err(reason) => failure(reason),
         },
+        ["check", path, "--explain"] => match policies_from(path) {
+            Ok(policies) => match validate_policies(&policies) {
+                Ok(()) => output(
+                    serde_json::json!({"configuration": "valid", "contracts": policies.len()}),
+                    0,
+                ),
+                Err(_) => match explain_policies(&policies) {
+                    Some((index, reason)) => output(
+                        serde_json::json!({"error": "configuration", "index": index, "reason": reason}),
+                        1,
+                    ),
+                    None => failure("configuration"),
+                },
+            },
+            Err(reason) => failure(reason),
+        },
+        ["init", rest @ ..] => init_policy(rest),
         ["inspect", path, contract, context_path, body_path] => {
             let policies = match policies(path) {
                 Ok(policies) => policies,

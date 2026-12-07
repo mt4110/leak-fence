@@ -1,0 +1,14 @@
+[
+  {
+    "id": "demo.customers",
+    "budget_group": "demo-customer-read",
+    "permission": "customer:read",
+    "fields": ["id", "tenant_id", "name"],
+    "tenant_field": "tenant_id",
+    "id_field": "id",
+    "max_records": 3,
+    "max_bytes": 4096,
+    "daily_records": 5,
+    "daily_bytes": 8192
+  }
+]

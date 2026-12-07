@@ -42,3 +42,5 @@ jobs:
           node --test tests/budget-sql.test.mjs
           npm run test:adapter
           npm run test:staging
+          npm run test:leaky
+          npm run demo:diff -- --verify-report

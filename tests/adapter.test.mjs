@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createProtectedHandler, protectJson } from '../.local/adapter-js/packages/adapter/index.js';
+import { createProtectedHandler, protectJson, protectResponse } from '../.local/adapter-js/packages/adapter/index.js';
 import { createCustomerAPI } from '../.local/adapter-js/examples/integration/customer-api.js';
 import { runtime, contracts, guardWorker, newState } from './runtime.mjs';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
@@ -176,4 +176,71 @@ test('integration runs inside workerd through a private Service Binding to the R
       }
     } finally { await mf.dispose(); }
   }
+});
+
+test('protectResponse checks existing Response through the Wasm guard and fails closed on non-JSON or non-200', async () => {
+  const mf = runtime({ policies: [{ ...contracts[0], daily_records: 2 }] });
+  const envBinding = binding(mf);
+  try {
+    const okRes = new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': 'session=secret', 'X-Extra': 'drop-me' },
+    });
+    const allowed = await protectResponse(envBinding, {
+      contract: 'sample.customers',
+      context: context(),
+      response: okRes,
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(await allowed.text(), body);
+    assert.equal(allowed.headers.get('Set-Cookie'), null);
+    assert.equal(allowed.headers.get('X-Extra'), null);
+    assert.equal(allowed.headers.get('Cache-Control'), 'no-store');
+
+    // Unauthorized record inside a 200 JSON Response is blocked with 403
+    const leakyRes = new Response('[{"id":"2","tenant_id":"acme","name":"SYNTHETIC_REJECT_MARKER"}]', {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const blocked = await protectResponse(envBinding, {
+      contract: 'sample.customers',
+      context: context(),
+      response: leakyRes,
+    });
+    assert.equal(blocked.status, 403);
+    const blockedText = await blocked.text();
+    assert.ok(!blockedText.includes('SYNTHETIC_REJECT_MARKER'));
+
+    // Non-200, non-JSON, compressed, oversized, invalid UTF-8 never disclose original body
+    for (const [res, expectedStatus] of [
+      [new Response('SYNTHETIC_REJECT_MARKER', { status: 500, headers: { 'Content-Type': 'application/json' } }), 503],
+      [new Response('SYNTHETIC_REJECT_MARKER', { status: 200, headers: { 'Content-Type': 'text/plain' } }), 503],
+      [new Response(body, { status: 200, headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' } }), 503],
+      [new Response('x'.repeat(262_145), { status: 200, headers: { 'Content-Type': 'application/json' } }), 403],
+      [new Response(new Uint8Array([0xff, 0xfe]), { status: 200, headers: { 'Content-Type': 'application/json' } }), 403],
+    ]) {
+      const out = await protectResponse(envBinding, { contract: 'sample.customers', context: context(), response: res });
+      assert.equal(out.status, expectedStatus);
+      const outText = await out.text();
+      assert.ok(!outText.includes('SYNTHETIC_REJECT_MARKER'));
+    }
+
+    // Consumed body fails closed
+    const consumed = new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } });
+    await consumed.text();
+    await refusal(await protectResponse(envBinding, { contract: 'sample.customers', context: context(), response: consumed }), 503);
+
+    // Cloned oversized Response returns 403 immediately even while original remains unread
+    const originalOversized = new Response('x'.repeat(262_145), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const clonedOut = await protectResponse(envBinding, {
+      contract: 'sample.customers',
+      context: context(),
+      response: originalOversized.clone(),
+    });
+    assert.equal(clonedOut.status, 403);
+    await originalOversized.body?.cancel();
+  } finally { await mf.dispose(); }
 });
