@@ -1,5 +1,6 @@
 /target/
 **/build/
+/packages/adapter/dist/
 /node_modules/
 /.local/
 /examples/zt-gateway/.local/

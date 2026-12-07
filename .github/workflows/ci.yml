@@ -37,6 +37,7 @@ jobs:
         run: |
           npm audit --audit-level=high
           npm run check:adapter
+          npm run pack:adapter:dry
           npm run build
           npm run test:worker
           node --test tests/budget-sql.test.mjs
