@@ -82,7 +82,7 @@ OSSを利用者のCloudflareアカウントへ配置すれば、その基盤利�
 
 ## 依存と更新
 
-Rust 1.95.0、worker/worker-build 0.8.7、Node 26.9.0を初期検証環境とする。
+Rust 1.95.0、worker/worker-build 0.9.0、Node 26.9.0を初期検証環境とする。
 Cargo.lockとpackage-lock.jsonを固定し、Dependabotによる提案は検証後に手動で取り込む。
 MiniflareはWrangler 4.171.0と同じ5.20261201.0-betaを使う。プレリリースの開発用依存であり、
 Cloudflare本番の動作保証として扱わない。
