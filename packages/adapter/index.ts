@@ -44,7 +44,8 @@ async function readBoundedBytes(response: Response, limit: number): Promise<Uint
       if (done) break;
       if (!value) continue;
       if (total + value.byteLength > limit) {
-        await reader.cancel().catch(() => {});
+        // Do not await tee branch cancellation, which stalls if a cloned peer remains unread.
+        void reader.cancel().catch(() => {});
         return null;
       }
       chunks.push(value);
@@ -109,7 +110,6 @@ export async function protectResponse(
 export interface ProtectOptions {
   signal?: AbortSignal;
 }
-
 /** Return this Response directly. An exception never falls back to the original data.
  * The guard is a PRIVATE Worker Service Binding in the caller's account.
  */
