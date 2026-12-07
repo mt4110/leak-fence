@@ -107,18 +107,36 @@ export async function protectResponse(
   }
 }
 
+export interface ProtectOptions {
+  signal?: AbortSignal;
+}
 /** Return this Response directly. An exception never falls back to the original data.
  * The guard is a PRIVATE Worker Service Binding in the caller's account.
  */
-export async function protectJson(binding: GuardBinding, disclosure: DisclosureRequest): Promise<Response> {
+export async function protectJson(
+  binding: GuardBinding,
+  disclosure: DisclosureRequest,
+  options?: ProtectOptions,
+): Promise<Response> {
+  const outerSignal = options?.signal;
+  if (outerSignal?.aborted) {
+    return stop(503, 'guard_unavailable');
+  }
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const onOuterAbort = () => controller.abort();
+  let onDeadlineAbort: (() => void) | undefined;
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
   try {
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         controller.abort();
         reject(new Error('guard_timeout'));
       }, 6000);
+      if (outerSignal) {
+        onDeadlineAbort = () => reject(new Error('outer_timeout'));
+        outerSignal.addEventListener('abort', onDeadlineAbort, { once: true });
+      }
     });
     const response = binding.fetch(new Request('https://leak-fence.internal/v1/protect', {
       method: 'POST',
@@ -132,6 +150,8 @@ export async function protectJson(binding: GuardBinding, disclosure: DisclosureR
     return stop(503, 'guard_unavailable');
   } finally {
     clearTimeout(timer);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+    if (onDeadlineAbort) outerSignal?.removeEventListener('abort', onDeadlineAbort);
   }
 }
 
@@ -150,11 +170,13 @@ export type AuthorizationDecision =
 export interface ProtectedReadOptions<Env> {
   /** Constant from the server's route configuration. */
   contract: string;
+  /** Optional end-to-end deadline (ms, 1..60000) covering authorize, readJson, and guard. */
+  totalTimeoutMs?: number;
   binding(env: Env): GuardBinding;
   /** Existing authentication AND object authorization. No data reads on denial. */
-  authorize(request: Request, env: Env): Promise<AuthorizationDecision>;
+  authorize(request: Request, env: Env, signal?: AbortSignal): Promise<AuthorizationDecision>;
   /** Read-only operation returning serialized JSON, never an HTTP Response. */
-  readJson(request: Request, env: Env, authority: Authority): Promise<string>;
+  readJson(request: Request, env: Env, authority: Authority, signal?: AbortSignal): Promise<string>;
 }
 
 const encoder = new TextEncoder();
@@ -180,12 +202,21 @@ function snapshot(context: Authority): Authority {
  */
 export function createProtectedHandler<Env>(options: ProtectedReadOptions<Env>):
   (request: Request, env: Env) => Promise<Response> {
-  const { contract, binding, authorize, readJson } = options;
+  const { contract, totalTimeoutMs, binding, authorize, readJson } = options;
   return async (request, env) => {
     if (request.method !== 'GET') return stop(405, 'method_not_allowed');
-    try {
+    if (
+      totalTimeoutMs !== undefined
+      && (!Number.isInteger(totalTimeoutMs) || totalTimeoutMs < 1 || totalTimeoutMs > 60_000)
+    ) {
+      return stop(503, 'integration_unavailable');
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = async (): Promise<Response> => {
       if (!validId(contract)) return stop(503, 'integration_unavailable');
-      const decision = await authorize(request, env);
+      const decision = await authorize(request, env, controller.signal);
+      if (controller.signal.aborted) return stop(503, 'integration_unavailable');
       if (!decision || typeof decision !== 'object') return stop(503, 'integration_unavailable');
       switch (decision.kind) {
         case 'unauthenticated': return stop(401, 'authentication');
@@ -198,11 +229,29 @@ export function createProtectedHandler<Env>(options: ProtectedReadOptions<Env>):
       const authority = snapshot(decision.context);
       const guard = binding(env);
       if (!guard || typeof guard.fetch !== 'function') return stop(503, 'guard_unavailable');
-      const body = await readJson(request, env, authority);
+      const body = await readJson(request, env, authority, controller.signal);
+      if (controller.signal.aborted) return stop(503, 'integration_unavailable');
       if (typeof body !== 'string') return stop(503, 'integration_unavailable');
-      return await protectJson(guard, { contract, context: authority, response_body: body });
+      return await protectJson(guard, { contract, context: authority, response_body: body }, {
+        signal: controller.signal,
+      });
+    };
+
+    try {
+      if (totalTimeoutMs === undefined) {
+        return await run();
+      }
+      const deadline = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('total_timeout'));
+        }, totalTimeoutMs);
+      });
+      return await Promise.race([run(), deadline]);
     } catch {
       return stop(503, 'integration_unavailable');
+    } finally {
+      clearTimeout(timer);
     }
   };
 }

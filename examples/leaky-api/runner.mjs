@@ -111,9 +111,9 @@ function buildBinding(mf) {
   };
 }
 
-export async function startLeakyServer({ port = 0 } = {}) {
-  const contracts = JSON.parse(readFileSync(CONTRACTS_PATH, 'utf8'));
-  const mf = runtime({ state: newState(), policies: contracts });
+export async function startLeakyServer({ port = 0, policies, state } = {}) {
+  const contracts = policies ?? JSON.parse(readFileSync(CONTRACTS_PATH, 'utf8'));
+  const mf = runtime({ state: state ?? newState(), policies: contracts });
   const app = createLeakyDemoApp();
   const env = { LEAK_FENCE: buildBinding(mf) };
 

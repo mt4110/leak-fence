@@ -244,3 +244,40 @@ test('protectResponse checks existing Response through the Wasm guard and fails 
     await originalOversized.body?.cancel();
   } finally { await mf.dispose(); }
 });
+
+test('totalTimeoutMs enforces end-to-end deadline across authorize and readJson without leaking data', async () => {
+  let reads = 0;
+  let authSignal;
+  const hungAuth = createProtectedHandler(options({
+    totalTimeoutMs: 40,
+    authorize: (_req, _env, signal) => {
+      authSignal = signal;
+      return new Promise(() => {});
+    },
+    readJson: async () => {
+      reads++;
+      return body;
+    },
+  }));
+  await refusal(await hungAuth(request(), { LEAK_FENCE: { async fetch() { throw new Error('unused'); } } }), 503);
+  assert.equal(authSignal?.aborted, true);
+  assert.equal(reads, 0);
+
+  let readSignal;
+  let guardCalls = 0;
+  const hungRead = createProtectedHandler(options({
+    totalTimeoutMs: 40,
+    readJson: (_req, _env, _auth, signal) => {
+      readSignal = signal;
+      return new Promise(() => {});
+    },
+  }));
+  await refusal(await hungRead(request(), { LEAK_FENCE: { async fetch() { guardCalls++; throw new Error('unused'); } } }), 503);
+  assert.equal(readSignal?.aborted, true);
+  assert.equal(guardCalls, 0);
+
+  for (const invalidTimeout of [0, -1, 1.5, 60_001, Number.NaN]) {
+    const invalidHandler = createProtectedHandler(options({ totalTimeoutMs: invalidTimeout }));
+    await refusal(await invalidHandler(request(), {}), 503);
+  }
+});

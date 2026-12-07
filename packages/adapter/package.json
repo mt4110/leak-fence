@@ -1,0 +1,20 @@
+{
+  "name": "@leak-fence/adapter",
+  "version": "0.1.2",
+  "private": true,
+  "description": "TypeScript integration helpers for calling a private LeakFence Worker via Service Binding.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}

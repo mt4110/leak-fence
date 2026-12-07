@@ -153,6 +153,7 @@ cargo clippy --locked -p leak-fence-core --all-targets -- -D warnings
 cargo clippy --locked -p leak-fence-cli --all-targets -- -D warnings
 cargo clippy --locked -p leak-fence-worker --target wasm32-unknown-unknown -- -D warnings
 npm run check:adapter
+npm run pack:adapter:dry
 npm run build
 npm run test:worker
 node --test tests/budget-sql.test.mjs
@@ -178,4 +179,4 @@ SQLiteの境界試験では、Rust側のSQLをNode.js組み込みのSQLiteで実
 - archive/python-prototype: [初期のPython試作](docs/PYTHON_PROTOTYPE.md)の保全先
 
 脆弱性の報告は[Security Policy](SECURITY.md)を参照してください。実データや認証情報をIssueへ貼らないでください。
-本番利用の判断材料と未完了の項目は[実用化の条件](docs/READINESS.md)に記載しています。
+導入から公開判断までの点検手順は[M1〜M3チェックリスト](docs/ADOPTION_CHECKLIST.md)と[ローカルM2ベンチマーク基準値](docs/LOCAL_BENCHMARK_BASELINE.md)、本番利用の判断材料と未完了の項目は[実用化の条件](docs/READINESS.md)に記載しています。
