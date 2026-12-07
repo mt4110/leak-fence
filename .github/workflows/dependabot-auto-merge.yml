@@ -1,24 +1,123 @@
-name: Dependabot minor auto-merge
+name: Dependabot minor/patch auto-merge
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    # Must match the `name:` field in .github/workflows/ci.yml.
+    workflows: ["CI"]
+    types: [completed]
 permissions: {}
 jobs:
   enable-auto-merge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    # Avoid pull_request_target (blocked by default on public repositories) by verifying
+    # Dependabot PRs only after CI succeeds, without checking out PR code.
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.pull_requests[0] != null &&
+      github.event.workflow_run.pull_requests[0].base.ref == 'main' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
       pull-requests: write
     steps:
-      # This privileged workflow never checks out or executes PR code.
-      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3
-        id: metadata
-      - if: steps.metadata.outputs.update-type == 'version-update:semver-minor'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.9.0'
+          package-manager-cache: false
+      - name: Verify Dependabot minor update and enable auto-merge
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: gh pr merge --auto --squash --match-head-commit "$PR_HEAD" "$PR_URL"
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync } from 'node:child_process';
+
+          const repo = process.env.REPO;
+          const prNumber = process.env.PR_NUMBER;
+          const expectedSha = process.env.WORKFLOW_HEAD_SHA;
+          if (!repo || !/^[1-9]\d*$/.test(prNumber || '') || !/^[a-f0-9]{40}$/.test(expectedSha || '')) {
+            throw new Error('Invalid workflow_run inputs');
+          }
+
+          function ghApi(endpoint) {
+            const out = execFileSync('gh', ['api', endpoint], { encoding: 'utf8' });
+            return JSON.parse(out);
+          }
+
+          function extractDependabotUpdateTypes(message) {
+            const lines = String(message || '').split(/\r?\n/);
+            const types = [];
+            let inYaml = false;
+            let sawUpdatedDeps = false;
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (trimmed === '---') {
+                inYaml = true;
+                sawUpdatedDeps = false;
+                continue;
+              }
+              if (inYaml && trimmed === '...') {
+                inYaml = false;
+                sawUpdatedDeps = false;
+                continue;
+              }
+              if (!inYaml) continue;
+              if (trimmed === 'updated-dependencies:') {
+                sawUpdatedDeps = true;
+                continue;
+              }
+              if (sawUpdatedDeps) {
+                const match = line.match(/^\s+update-type:\s*(\S+)\s*$/);
+                if (match) types.push(match[1]);
+              }
+            }
+            return types;
+          }
+
+          const pr = ghApi(`/repos/${repo}/pulls/${prNumber}`);
+          if (
+            pr.state !== 'open' ||
+            pr.draft ||
+            pr.base?.ref !== 'main' ||
+            pr.user?.login !== 'dependabot[bot]' ||
+            pr.head?.repo?.full_name !== repo ||
+            pr.head?.sha !== expectedSha
+          ) {
+            console.log('Skipping: PR is not an eligible open Dependabot PR for main.');
+            process.exit(0);
+          }
+
+          const commits = ghApi(`/repos/${repo}/pulls/${prNumber}/commits?per_page=100`);
+          if (!Array.isArray(commits) || commits.length === 0 || commits.length >= 100) {
+            console.log('Skipping: unexpected commit count.');
+            process.exit(0);
+          }
+
+          const allVerifiedDependabot = commits.every(
+            (c) => c.author?.login === 'dependabot[bot]' && c.commit?.verification?.verified === true,
+          );
+          if (!allVerifiedDependabot) {
+            console.log('Skipping: PR contains non-Dependabot or unverified commits.');
+            process.exit(0);
+          }
+
+          const allowedUpdateTypes = new Set([
+            'version-update:semver-minor',
+            'version-update:semver-patch',
+          ]);
+          const updateTypes = commits.flatMap((c) => extractDependabotUpdateTypes(c.commit?.message));
+          if (updateTypes.length === 0 || !updateTypes.every((t) => allowedUpdateTypes.has(t))) {
+            console.log(`Skipping: update types [${updateTypes.join(', ')}] are outside minor/patch.`);
+            process.exit(0);
+          }
+
+          execFileSync(
+            'gh',
+            ['pr', 'merge', '--auto', '--squash', '--match-head-commit', pr.head.sha, pr.html_url],
+            { stdio: 'inherit' },
+          );
+          EOF
