@@ -1,4 +1,4 @@
-name: Dependabot minor auto-merge
+name: Dependabot minor/patch auto-merge
 on:
   workflow_run:
     # Must match the `name:` field in .github/workflows/ci.yml.
@@ -105,10 +105,13 @@ jobs:
             process.exit(0);
           }
 
+          const allowedUpdateTypes = new Set([
+            'version-update:semver-minor',
+            'version-update:semver-patch',
+          ]);
           const updateTypes = commits.flatMap((c) => extractDependabotUpdateTypes(c.commit?.message));
-          // Preserves the original scope (semver-minor only; excludes semver-patch and semver-major).
-          if (updateTypes.length === 0 || !updateTypes.every((t) => t === 'version-update:semver-minor')) {
-            console.log(`Skipping: update types [${updateTypes.join(', ')}] are not strictly semver-minor.`);
+          if (updateTypes.length === 0 || !updateTypes.every((t) => allowedUpdateTypes.has(t))) {
+            console.log(`Skipping: update types [${updateTypes.join(', ')}] are outside minor/patch.`);
             process.exit(0);
           }
 
