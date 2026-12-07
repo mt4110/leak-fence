@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.2] - 2026-12-07
 
 ### Added
 - `examples/leaky-api/` に「LeakFence なし (`/raw`) / あり (`/fenced`)」を同一バグ実装で比較する 127.0.0.1 対比デモ（`npm run demo:diff`, `npm run demo:serve`, `npm run test:leaky`）を追加。

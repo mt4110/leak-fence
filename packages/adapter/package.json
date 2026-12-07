@@ -1,6 +1,6 @@
 {
   "name": "@leak-fence/adapter",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "TypeScript integration helpers for calling a private LeakFence Worker via Service Binding.",
   "license": "MIT",
