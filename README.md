@@ -47,6 +47,12 @@ npm run demo
 Cloudflareアカウント、デプロイ、実データは不要です。
 ローカル試験の状態は.local/worker-test-*に残ります。
 
+同じバグ入りHTTP APIに対して「LeakFence なし／あり」を比較する対比デモも用意しています（[対比デモ手順](examples/leaky-api/README.md)）。
+
+```sh
+npm run demo:diff
+```
+
 認証済みAPIからの接続を試す場合は[検証環境の計画](docs/STAGING_VALIDATION.md)を参照してください。
 専用の合成API、ローカルService Binding試験、回数を限定したクラウド試験手順を用意しています。
 既存製品への導入実績や販売需要の証明とは別に扱います。
@@ -87,6 +93,7 @@ Cloudflareアカウント、デプロイ、実データは不要です。
 `createProtectedHandler`は、認可が成功した後だけデータを読み取り、固定した認可結果でガードを呼びます。
 未認証401・権限なし403・非GET405では読み取り処理を呼ばず、設定や接続・読み取りの失敗は503です。
 戻り値のResponseをそのまま返してください。認可ルールの正しさや、他のルートへの適用漏れは自動で判定しません。
+既存の200 JSON `Response` をそのまま保護する `protectResponse` も用意しています。
 
 既存コードへ低水準の`protectJson`を直接組み込む場合は次の形です。
 
@@ -151,6 +158,8 @@ npm run test:worker
 node --test tests/budget-sql.test.mjs
 npm run test:adapter
 npm run test:staging
+npm run test:leaky
+npm run demo:diff -- --verify-report
 npm audit --audit-level=high
 ```
 
@@ -164,6 +173,7 @@ SQLiteの境界試験では、Rust側のSQLをNode.js組み込みのSQLiteで実
 - crates/cli: 外部送信しない設定・応答検査と合成デモ
 - crates/worker: 非公開WorkerとDurable Object
 - packages/adapter: TypeScript側の接続関数
+- examples/leaky-api: バグ入り合成APIに対するなし／あり対比デモ
 - tests: ローカルworkerdとSQLiteの試験
 - archive/python-prototype: [初期のPython試作](docs/PYTHON_PROTOTYPE.md)の保全先
 
