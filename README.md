@@ -32,10 +32,10 @@ CLIはWorkerと同じRustの検査コードを使用します。Cloudflareアカ
 
 ### 日次取得枠までローカルで体験
 
-Rustに加え、Node.js 26.9.0とworker-build 0.8.7を使用します。
+Rustに加え、Node.js 26.9.0とworker-build 0.9.0を使用します。
 
 ```sh
-cargo install worker-build --version 0.8.7 --locked
+cargo install worker-build --version 0.9.0 --locked
 npm ci --ignore-scripts
 npm run build
 npm run demo
