@@ -1,3 +1,5 @@
+# Referenced by .github/workflows/dependabot-auto-merge.yml (workflows: ["CI"]).
+# Update that file too if this workflow name changes.
 name: CI
 on:
   push:
