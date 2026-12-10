@@ -25,6 +25,6 @@
   "devDependencies": {
     "miniflare": "5.20261201.0-beta",
     "typescript": "7.0.2",
-    "wrangler": "4.171.0"
+    "wrangler": "4.171.1"
   }
 }
