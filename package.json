@@ -23,7 +23,7 @@
     "validate:zt": "npm run build:zt && node scripts/zt-gateway-validation.mjs"
   },
   "devDependencies": {
-    "miniflare": "5.20261201.0-beta",
+    "miniflare": "5.20261217.0",
     "typescript": "7.0.2",
     "wrangler": "4.171.0"
   }
