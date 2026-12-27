@@ -1,5 +1,6 @@
-//! Offline checks using the same validation code as the Worker. No networking,
-//! persistence, quota reservation, or response-body output.
+//! Policy, offline response, and local loopback HTTP guard checks using the
+//! same validation code as the Worker.
+mod http_guard;
 use leak_fence_core::{
     Context, MAX_BODY_BYTES, MAX_RECORDS, Policy, inspect, valid_id, validate_policies,
 };
@@ -358,6 +359,13 @@ fn demo() -> ExitCode {
     )
 }
 
+fn bounded_file_str(path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    bounded_file(path, limit).map_err(|err| match err {
+        ReadFailure::Io => "file_read",
+        ReadFailure::Limit => "byte_limit",
+    })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args
@@ -367,13 +375,14 @@ fn main() -> ExitCode {
         .as_slice()
     {
         [] | ["help" | "--help" | "-h"] => {
-            let text = "LeakFence: offline policy and response checks / ローカル設定・応答検査\n\
+            let text = "LeakFence: policy, response, and local HTTP guard checks / ローカル設定・応答・HTTPゲート検査\n\
                 leak-fence check <policies.json> [--explain]\n\
                 leak-fence init <sample.json> [--contract <id>] [--permission <perm>] [--tenant-field <key>] [--id-field <key>]\n\
                 leak-fence inspect <policies.json> <contract> <context.json> <response.json>\n\
+                leak-fence http-guard --listen 127.0.0.1:0 --upstream <host:port> --policies <policies.json> --contract <id> --context <context.json> [--max-requests N] [--ready-file FILE] [--evidence-out FILE]\n\
                 leak-fence demo\n\
-                inspect does NOT enforce or reserve daily quotas. No data is sent or saved.\n\
-                inspectは内容検査のみ。日次枠は確認・消費せず、データの送信・保存もしません。\n\
+                leak-fence demo-http [--evidence-out FILE]\n\
+                inspect does NOT enforce or reserve daily quotas; http-guard and demo-http enforce content + in-process daily quotas on loopback.\n\
                 Exit: 0 passed, 2 content denied, 1 configuration/file/usage failure.\n";
             if io::stdout().write_all(text.as_bytes()).is_err() {
                 ExitCode::FAILURE
@@ -382,6 +391,8 @@ fn main() -> ExitCode {
             }
         }
         ["demo"] => demo(),
+        ["demo-http", rest @ ..] => http_guard::run_demo_http(rest),
+        ["http-guard", rest @ ..] => http_guard::run_http_guard(rest, policies, bounded_file_str),
         ["check", path] => match policies(path) {
             Ok(policies) => output(
                 serde_json::json!({"configuration": "valid", "contracts": policies.len()}),

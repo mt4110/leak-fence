@@ -171,12 +171,12 @@ SQLiteの境界試験では、Rust側のSQLをNode.js組み込みのSQLiteで実
 ## 構成
 
 - crates/core: Rustの返却契約検査と取得枠SQL
-- crates/cli: 外部送信しない設定・応答検査と合成デモ
+- crates/cli: 設定・応答検査・ローカル loopback HTTP ゲート (`http-guard` / `demo-http`) と合成デモ
 - crates/worker: 非公開WorkerとDurable Object
 - packages/adapter: TypeScript側の接続関数
 - examples/leaky-api: バグ入り合成APIに対するなし／あり対比デモ
 - tests: ローカルworkerdとSQLiteの試験
-- archive/python-prototype: [初期のPython試作](docs/PYTHON_PROTOTYPE.md)の保全先
+- docs/PYTHON_PROTOTYPE.md: 初期Python試作の設計記録（Rust完全移行に伴いPythonコードは撤去済み）
 
 脆弱性の報告は[Security Policy](SECURITY.md)を参照してください。実データや認証情報をIssueへ貼らないでください。
 導入から公開判断までの点検手順は[M1〜M3チェックリスト](docs/ADOPTION_CHECKLIST.md)と[ローカルM2ベンチマーク基準値](docs/LOCAL_BENCHMARK_BASELINE.md)、本番利用の判断材料と未完了の項目は[実用化の条件](docs/READINESS.md)に記載しています。
