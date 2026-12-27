@@ -49,48 +49,120 @@ impl GuardMetrics {
     }
 }
 
+fn write_http_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut header = format!("HTTP/1.1 {status} {reason}\r\n");
+    let mut has_content_type = false;
+    for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_content_type {
+        header.push_str("Content-Type: application/json\r\n");
+    }
+    header.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
 fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    write_http_response_with_headers(stream, status, reason, &[], body)
 }
 
-fn decode_chunked(raw: &[u8], max_body: usize) -> Result<Vec<u8>, &'static str> {
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+    max_body: usize,
+) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut tmp = [0u8; 4096];
+    let raw_cap = max_body.saturating_add(32_768);
+
+    fn ensure_bytes(
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+        needed: usize,
+        raw_cap: usize,
+    ) -> Result<(), &'static str> {
+        let mut local_tmp = [0u8; 4096];
+        while buf.len() < needed {
+            if buf.len() > raw_cap {
+                return Err("byte_limit");
+            }
+            let n = stream.read(&mut local_tmp).map_err(|_| "io_read")?;
+            if n == 0 {
+                return Err("truncated_chunked");
+            }
+            buf.extend_from_slice(&local_tmp[..n]);
+        }
+        Ok(())
+    }
+
     loop {
-        let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("invalid_chunked");
+        let crlf_rel = loop {
+            if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                break rel;
+            }
+            if buf.len() > raw_cap {
+                return Err("byte_limit");
+            }
+            let n = stream.read(&mut tmp).map_err(|_| "io_read")?;
+            if n == 0 {
+                return Err("truncated_chunked");
+            }
+            buf.extend_from_slice(&tmp[..n]);
         };
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel]).map_err(|_| "invalid_chunked")?;
+        let size_line =
+            std::str::from_utf8(&buf[pos..pos + crlf_rel]).map_err(|_| "invalid_chunked")?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| "invalid_chunked")?;
-        pos += rel + 2;
+        pos += crlf_rel + 2;
         if chunk_len == 0 {
-            break;
+            // Drain trailer block until terminating CRLF
+            loop {
+                if buf[pos..].starts_with(b"\r\n") {
+                    return Ok(out);
+                }
+                if buf[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                    return Ok(out);
+                }
+                if buf.len() > raw_cap {
+                    return Err("byte_limit");
+                }
+                let n = stream.read(&mut tmp).map_err(|_| "io_read")?;
+                if n == 0 {
+                    return Err("truncated_chunked");
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
         }
         if out.len().saturating_add(chunk_len) > max_body {
             return Err("byte_limit");
         }
-        if pos.saturating_add(chunk_len + 2) > raw.len() {
-            return Err("truncated_chunked");
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+        ensure_bytes(stream, &mut buf, pos.saturating_add(chunk_len + 2), raw_cap)?;
+        out.extend_from_slice(&buf[pos..pos + chunk_len]);
+        if &buf[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
             return Err("invalid_chunked");
         }
         pos += chunk_len + 2;
     }
-    Ok(out)
 }
 
 fn read_http_message(
@@ -132,18 +204,7 @@ fn read_http_message(
     }
     let mut body = buf[header_end..].to_vec();
     if is_chunked {
-        let raw_cap = max_body.saturating_add(16_384);
-        while body.len() <= raw_cap {
-            if body.windows(5).any(|w| w == b"0\r\n\r\n") {
-                break;
-            }
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-                Err(_) => return Err("io_read"),
-            }
-        }
-        body = decode_chunked(&body, max_body)?;
+        body = read_chunked_body(stream, body, max_body)?;
     } else if let Some(len) = content_length {
         if len > max_body {
             return Err("byte_limit");
@@ -161,7 +222,7 @@ fn read_http_message(
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
-                Err(_) => break,
+                Err(_) => return Err("io_read"),
             }
         }
         if body.len() > max_body {
@@ -171,11 +232,13 @@ fn read_http_message(
     Ok((head.to_string(), body))
 }
 
+type UpstreamResponse = (u16, String, Vec<(String, String)>, Vec<u8>);
+
 fn forward_to_upstream(
     upstream: &str,
     request_head: &str,
     request_body: &[u8],
-) -> Result<(u16, String, Vec<u8>), &'static str> {
+) -> Result<UpstreamResponse, &'static str> {
     let mut lines = request_head.lines();
     let first_line = lines.next().ok_or("bad_request")?;
     let mut parts = first_line.split_whitespace();
@@ -211,7 +274,8 @@ fn forward_to_upstream(
     }
     up.flush().map_err(|_| "upstream_write")?;
     let (resp_head, body) = read_http_message(&mut up, MAX_BODY_BYTES, false)?;
-    let status_line = resp_head.lines().next().ok_or("bad_upstream_status")?;
+    let mut resp_lines = resp_head.lines();
+    let status_line = resp_lines.next().ok_or("bad_upstream_status")?;
     let mut sp = status_line.splitn(3, ' ');
     let _ver = sp.next().ok_or("bad_upstream_status")?;
     let status = sp
@@ -219,7 +283,31 @@ fn forward_to_upstream(
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or("bad_upstream_status")?;
     let reason = sp.next().unwrap_or("OK").to_string();
-    Ok((status, reason, body))
+    let mut forward_headers = Vec::new();
+    for line in resp_lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
+            ) {
+                continue;
+            }
+            forward_headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Ok((status, reason, forward_headers, body))
 }
 
 fn handle_client(
@@ -243,7 +331,7 @@ fn handle_client(
         }
     };
 
-    let (up_status, up_reason, upstream_body) =
+    let (up_status, up_reason, up_headers, upstream_body) =
         match forward_to_upstream(upstream, &req_head, &req_body) {
             Ok(v) => v,
             Err(reason) => {
@@ -274,7 +362,13 @@ fn handle_client(
             m.latencies_ms.push(elapsed_ms);
         }
         let payload = format!(r#"{{"error":"upstream_status_{up_status}"}}"#);
-        let _ = write_http_response(&mut client, up_status, &up_reason, payload.as_bytes());
+        let _ = write_http_response_with_headers(
+            &mut client,
+            up_status,
+            &up_reason,
+            &up_headers,
+            payload.as_bytes(),
+        );
         return;
     }
 
@@ -329,7 +423,13 @@ fn handle_client(
             m.allowed_count += 1;
             m.latencies_ms.push(elapsed_ms);
             drop(m);
-            let _ = write_http_response(&mut client, up_status, &up_reason, &upstream_body);
+            let _ = write_http_response_with_headers(
+                &mut client,
+                up_status,
+                &up_reason,
+                &up_headers,
+                &upstream_body,
+            );
         }
         Err(reason) => {
             let code = reason.code();
