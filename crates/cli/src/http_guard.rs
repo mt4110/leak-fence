@@ -295,6 +295,9 @@ fn read_http_message_from_buf(
         if body.len() > max_body {
             return Err("byte_limit");
         }
+    } else {
+        // An HTTP request without Transfer-Encoding or Content-Length has an empty body.
+        body.clear();
     }
     Ok((head, body))
 }
@@ -347,7 +350,9 @@ fn forward_to_upstream(
     let is_head = method.eq_ignore_ascii_case("HEAD");
     let mut up = TcpStream::connect(upstream).map_err(|_| "upstream_connect")?;
     let _ = up.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+    );
     let mut had_body_framing = false;
     for line in lines {
         if line.is_empty() {
@@ -359,7 +364,7 @@ fn forward_to_upstream(
                 had_body_framing = true;
                 continue;
             }
-            if kl == "host" || kl == "connection" || kl == "expect" {
+            if kl == "host" || kl == "connection" || kl == "expect" || kl == "accept-encoding" {
                 continue;
             }
             req.push_str(line);
