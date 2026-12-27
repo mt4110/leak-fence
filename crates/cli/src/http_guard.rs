@@ -1,0 +1,559 @@
+//! Local live HTTP reverse-proxy guard (`leak-fence http-guard` / `demo-http`).
+//!
+//! Uses only `std::net` + `leak_fence_core::inspect` + in-process daily quota
+//! tracking (zero extra crate dependencies) so API IDOR, unapproved fields, and
+//! mass-scraping quota overruns are enforced Fail-Closed on real HTTP traffic
+//! with quantitative primary evidence JSON.
+
+use leak_fence_core::{Context, MAX_BODY_BYTES, Policy, inspect};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct GuardMetrics {
+    requests_total: u64,
+    allowed_count: u64,
+    blocked_count: u64,
+    blocked_by_reason: BTreeMap<String, u64>,
+    upstream_sensitive_bytes_intercepted: u64,
+    downstream_leaked_bytes: u64,
+    quota_records_used: u64,
+    quota_bytes_used: u64,
+    latencies_ms: Vec<f64>,
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn read_http_message(
+    stream: &mut TcpStream,
+    max_body: usize,
+    is_request: bool,
+) -> Result<(String, Vec<u8>), &'static str> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).map_err(|_| "io_read")?;
+        if n == 0 {
+            return Err("eof");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 32_768 {
+            return Err("header_too_large");
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| "invalid_header")?;
+    let mut content_length: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().ok();
+        }
+    }
+    let mut body = buf[header_end..].to_vec();
+    if let Some(len) = content_length {
+        if len > max_body {
+            return Err("byte_limit");
+        }
+        while body.len() < len {
+            let n = stream.read(&mut chunk).map_err(|_| "io_read")?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(len);
+    } else if !is_request {
+        while body.len() <= max_body {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        if body.len() > max_body {
+            return Err("byte_limit");
+        }
+    }
+    Ok((head.to_string(), body))
+}
+
+fn forward_to_upstream(upstream: &str, request_head: &str) -> Result<Vec<u8>, &'static str> {
+    let first_line = request_head.lines().next().ok_or("bad_request")?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().ok_or("bad_request")?;
+    let path = parts.next().ok_or("bad_request")?;
+    let mut up = TcpStream::connect(upstream).map_err(|_| "upstream_connect")?;
+    let _ = up.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n");
+    up.write_all(req.as_bytes()).map_err(|_| "upstream_write")?;
+    up.flush().map_err(|_| "upstream_write")?;
+    let (_resp_head, body) = read_http_message(&mut up, MAX_BODY_BYTES, false)?;
+    Ok(body)
+}
+
+fn handle_client(
+    mut client: TcpStream,
+    upstream: &str,
+    policy: &Policy,
+    context: &Context,
+    metrics: &Arc<Mutex<GuardMetrics>>,
+) {
+    let started = Instant::now();
+    let (req_head, _req_body) = match read_http_message(&mut client, 65_536, true) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = write_http_response(
+                &mut client,
+                400,
+                "Bad Request",
+                br#"{"error":"bad_request"}"#,
+            );
+            return;
+        }
+    };
+
+    let upstream_body = match forward_to_upstream(upstream, &req_head) {
+        Ok(b) => b,
+        Err(reason) => {
+            if let Ok(mut m) = metrics.lock() {
+                m.requests_total += 1;
+                m.blocked_count += 1;
+                *m.blocked_by_reason.entry(reason.to_string()).or_default() += 1;
+                m.latencies_ms
+                    .push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            let payload = format!(r#"{{"error":"{reason}"}}"#);
+            let _ = write_http_response(&mut client, 502, "Bad Gateway", payload.as_bytes());
+            return;
+        }
+    };
+
+    let decision = inspect(&upstream_body, policy, context);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    match decision {
+        Ok(cost) => {
+            let mut m = metrics.lock().expect("metrics lock");
+            m.requests_total += 1;
+            let next_records = m.quota_records_used.saturating_add(cost.records);
+            let next_bytes = m.quota_bytes_used.saturating_add(cost.bytes);
+            if next_records > policy.daily_records {
+                m.blocked_count += 1;
+                *m.blocked_by_reason
+                    .entry("daily_records_exceeded".to_string())
+                    .or_default() += 1;
+                m.upstream_sensitive_bytes_intercepted = m
+                    .upstream_sensitive_bytes_intercepted
+                    .saturating_add(upstream_body.len() as u64);
+                m.latencies_ms.push(elapsed_ms);
+                drop(m);
+                let _ = write_http_response(
+                    &mut client,
+                    429,
+                    "Too Many Requests",
+                    br#"{"error":"daily_records_exceeded"}"#,
+                );
+                return;
+            }
+            if next_bytes > policy.daily_bytes {
+                m.blocked_count += 1;
+                *m.blocked_by_reason
+                    .entry("daily_bytes_exceeded".to_string())
+                    .or_default() += 1;
+                m.upstream_sensitive_bytes_intercepted = m
+                    .upstream_sensitive_bytes_intercepted
+                    .saturating_add(upstream_body.len() as u64);
+                m.latencies_ms.push(elapsed_ms);
+                drop(m);
+                let _ = write_http_response(
+                    &mut client,
+                    429,
+                    "Too Many Requests",
+                    br#"{"error":"daily_bytes_exceeded"}"#,
+                );
+                return;
+            }
+            m.quota_records_used = next_records;
+            m.quota_bytes_used = next_bytes;
+            m.allowed_count += 1;
+            m.latencies_ms.push(elapsed_ms);
+            drop(m);
+            let _ = write_http_response(&mut client, 200, "OK", &upstream_body);
+        }
+        Err(reason) => {
+            let code = reason.code();
+            let mut m = metrics.lock().expect("metrics lock");
+            m.requests_total += 1;
+            m.blocked_count += 1;
+            *m.blocked_by_reason.entry(code.to_string()).or_default() += 1;
+            m.upstream_sensitive_bytes_intercepted = m
+                .upstream_sensitive_bytes_intercepted
+                .saturating_add(upstream_body.len() as u64);
+            m.latencies_ms.push(elapsed_ms);
+            drop(m);
+            let payload = format!(r#"{{"error":"{code}"}}"#);
+            let _ = write_http_response(&mut client, 403, "Forbidden", payload.as_bytes());
+        }
+    }
+}
+
+fn median_ms(latencies: &[f64]) -> f64 {
+    if latencies.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = latencies.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    sorted[sorted.len() / 2]
+}
+
+fn evidence_json(policy: &Policy, m: &GuardMetrics) -> serde_json::Value {
+    json!({
+        "schema_version": 1,
+        "tool": "leak-fence",
+        "mode": "http-guard",
+        "contract_id": policy.id,
+        "daily_records_limit": policy.daily_records,
+        "daily_bytes_limit": policy.daily_bytes,
+        "requests_total": m.requests_total,
+        "allowed_count": m.allowed_count,
+        "blocked_count": m.blocked_count,
+        "blocked_by_reason": m.blocked_by_reason,
+        "upstream_sensitive_bytes_intercepted": m.upstream_sensitive_bytes_intercepted,
+        "downstream_leaked_bytes": m.downstream_leaked_bytes,
+        "quota_records_used": m.quota_records_used,
+        "quota_bytes_used": m.quota_bytes_used,
+        "latency_p50_ms": median_ms(&m.latencies_ms),
+    })
+}
+
+pub fn run_http_guard(
+    args: &[&str],
+    load_policies: fn(&str) -> Result<Vec<Policy>, &'static str>,
+    read_file_bounded: fn(&str, usize) -> Result<Vec<u8>, &'static str>,
+) -> ExitCode {
+    let mut listen = "127.0.0.1:0";
+    let mut upstream: Option<&str> = None;
+    let mut policies_path: Option<&str> = None;
+    let mut contract: Option<&str> = None;
+    let mut context_path: Option<&str> = None;
+    let mut max_requests: Option<u64> = None;
+    let mut ready_file: Option<&str> = None;
+    let mut evidence_out: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--listen" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                listen = v;
+                i += 2;
+            }
+            "--upstream" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                upstream = Some(v);
+                i += 2;
+            }
+            "--policies" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                policies_path = Some(v);
+                i += 2;
+            }
+            "--contract" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                contract = Some(v);
+                i += 2;
+            }
+            "--context" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                context_path = Some(v);
+                i += 2;
+            }
+            "--max-requests" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                let Ok(n) = v.parse::<u64>() else {
+                    return super::failure("usage");
+                };
+                max_requests = Some(n);
+                i += 2;
+            }
+            "--ready-file" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                ready_file = Some(v);
+                i += 2;
+            }
+            "--evidence-out" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                evidence_out = Some(v);
+                i += 2;
+            }
+            _ => return super::failure("usage"),
+        }
+    }
+
+    let (Some(upstream), Some(policies_path), Some(contract), Some(context_path)) =
+        (upstream, policies_path, contract, context_path)
+    else {
+        return super::failure("usage");
+    };
+
+    let policies = match load_policies(policies_path) {
+        Ok(p) => p,
+        Err(reason) => return super::failure(reason),
+    };
+    let Some(policy) = policies.into_iter().find(|p| p.id == contract) else {
+        return super::denied("unconfigured_contract");
+    };
+    let context: Context = match read_file_bounded(context_path, 1_700_000) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(c) => c,
+            Err(_) => return super::failure("context_json"),
+        },
+        Err(r) => return super::failure(r),
+    };
+
+    let listener = match TcpListener::bind(listen) {
+        Ok(l) => l,
+        Err(_) => return super::failure("bind_failed"),
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        return super::failure("bind_failed");
+    };
+    if !local_addr.ip().is_loopback() {
+        return super::failure("non_loopback_bind_forbidden");
+    }
+
+    if let Some(rf) = ready_file
+        && fs::write(rf, format!("http://{local_addr}\n")).is_err()
+    {
+        return super::failure("ready_file");
+    }
+    eprintln!("leak-fence http-guard listening on http://{local_addr}");
+
+    let metrics = Arc::new(Mutex::new(GuardMetrics::default()));
+    let mut handled = 0u64;
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else { continue };
+        handle_client(stream, upstream, &policy, &context, &metrics);
+        handled += 1;
+        if let Some(limit) = max_requests
+            && handled >= limit
+        {
+            break;
+        }
+    }
+
+    let report = {
+        let m = metrics.lock().expect("metrics lock");
+        evidence_json(&policy, &m)
+    };
+    if let Some(out) = evidence_out {
+        if let Some(parent) = Path::new(out).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(out, format!("{report}\n")).is_err() {
+            return super::failure("evidence_write");
+        }
+    }
+    super::output(report, 0)
+}
+
+fn raw_http_get(addr: &str, path: &str) -> Result<(u16, Vec<u8>), &'static str> {
+    let mut stream = TcpStream::connect(addr).map_err(|_| "connect")?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).map_err(|_| "write")?;
+    stream.flush().map_err(|_| "write")?;
+    let (head, body) = read_http_message(&mut stream, MAX_BODY_BYTES, false)?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("bad_status")?;
+    Ok((status, body))
+}
+
+/// Self-contained Before vs After live HTTP simulation proving LeakFence blocks
+/// IDOR (foreign tenant), unapproved sensitive fields, and mass scraping quota overrun.
+pub fn run_demo_http(args: &[&str]) -> ExitCode {
+    let mut evidence_out: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--evidence-out" => {
+                let Some(v) = args.get(i + 1) else {
+                    return super::failure("usage");
+                };
+                evidence_out = Some(v);
+                i += 2;
+            }
+            _ => return super::failure("usage"),
+        }
+    }
+
+    let mut policies: Vec<Policy> =
+        match serde_json::from_slice(include_bytes!("../../../examples/contracts.json")) {
+            Ok(p) => p,
+            Err(_) => return super::failure("demo_configuration"),
+        };
+    let mut policy = policies.remove(0);
+    // Tight daily quota (1 record) so the 2nd legitimate-looking scrape is blocked by quota.
+    policy.daily_records = 1;
+    let context: Context =
+        match serde_json::from_slice(include_bytes!("../../../examples/inspection/context.json")) {
+            Ok(c) => c,
+            Err(_) => return super::failure("demo_configuration"),
+        };
+
+    let allowed_body = include_bytes!("../../../examples/inspection/allowed.json").to_vec();
+    let idor_body = include_bytes!("../../../examples/inspection/foreign-tenant.json").to_vec();
+    let extra_body = include_bytes!("../../../examples/inspection/extra-field.json").to_vec();
+
+    // Start leaky upstream serving 8 requests (4 Before direct + 4 After guarded)
+    let up_listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return super::failure("bind_failed"),
+    };
+    let up_addr = up_listener.local_addr().unwrap().to_string();
+    let a_clone = allowed_body.clone();
+    let i_clone = idor_body.clone();
+    let e_clone = extra_body.clone();
+    let up_thread = thread::spawn(move || {
+        for incoming in up_listener.incoming().take(8) {
+            let Ok(mut s) = incoming else { break };
+            let Ok((head, _)) = read_http_message(&mut s, 4096, true) else {
+                continue;
+            };
+            let path = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let payload = match path {
+                "/idor" => &i_clone,
+                "/extra" => &e_clone,
+                _ => &a_clone,
+            };
+            let _ = write_http_response(&mut s, 200, "OK", payload);
+        }
+    });
+
+    // BEFORE: Direct upstream without LeakFence (measures exact unauthorized bytes leaked)
+    let mut before_leaked_bytes = 0u64;
+    let mut before_leaked_records = 0u64;
+    for path in ["/allowed", "/idor", "/extra", "/scrape"] {
+        let Ok((status, body)) = raw_http_get(&up_addr, path) else {
+            return super::failure("before_http_failed");
+        };
+        if status == 200 && path != "/allowed" {
+            before_leaked_bytes += body.len() as u64;
+            before_leaked_records += 1;
+        }
+    }
+
+    // AFTER: Through live LeakFence http-guard
+    let guard_listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return super::failure("bind_failed"),
+    };
+    let guard_addr = guard_listener.local_addr().unwrap().to_string();
+    let metrics = Arc::new(Mutex::new(GuardMetrics::default()));
+    let m_bg = Arc::clone(&metrics);
+    let up_bg = up_addr.clone();
+    let pol_bg = policy.clone();
+    let ctx_bg = context.clone();
+    let guard_thread = thread::spawn(move || {
+        for incoming in guard_listener.incoming().take(4) {
+            let Ok(stream) = incoming else { break };
+            handle_client(stream, &up_bg, &pol_bg, &ctx_bg, &m_bg);
+        }
+    });
+
+    let mut statuses = BTreeMap::new();
+    let mut after_leaked_bytes = 0u64;
+    for path in ["/allowed", "/idor", "/extra", "/scrape"] {
+        let Ok((status, body)) = raw_http_get(&guard_addr, path) else {
+            return super::failure("after_http_failed");
+        };
+        statuses.insert(path.to_string(), status);
+        if path != "/allowed" && status == 200 {
+            after_leaked_bytes += body.len() as u64;
+        }
+    }
+    let _ = guard_thread.join();
+    let _ = up_thread.join();
+
+    let m = metrics.lock().expect("metrics lock");
+    let all_passed = statuses.get("/allowed") == Some(&200)
+        && statuses.get("/idor") == Some(&403)
+        && statuses.get("/extra") == Some(&403)
+        && statuses.get("/scrape") == Some(&429)
+        && after_leaked_bytes == 0;
+
+    let report = json!({
+        "schema_version": 1,
+        "tool": "leak-fence",
+        "mode": "demo-http",
+        "all_passed": all_passed,
+        "before_leaked_bytes": before_leaked_bytes,
+        "before_leaked_records": before_leaked_records,
+        "after_leaked_bytes": after_leaked_bytes,
+        "statuses": statuses,
+        "guard_metrics": evidence_json(&policy, &m),
+    });
+
+    if let Some(out) = evidence_out {
+        if let Some(parent) = Path::new(out).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(out, format!("{report}\n")).is_err() {
+            return super::failure("evidence_write");
+        }
+    }
+    super::output(report, if all_passed { 0 } else { 2 })
+}
