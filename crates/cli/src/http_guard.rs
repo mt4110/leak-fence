@@ -64,6 +64,35 @@ fn write_http_response(
     stream.flush()
 }
 
+fn decode_chunked(raw: &[u8], max_body: usize) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("invalid_chunked");
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel]).map_err(|_| "invalid_chunked")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| "invalid_chunked")?;
+        pos += rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_body {
+            return Err("byte_limit");
+        }
+        if pos.saturating_add(chunk_len + 2) > raw.len() {
+            return Err("truncated_chunked");
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return Err("invalid_chunked");
+        }
+        pos += chunk_len + 2;
+    }
+    Ok(out)
+}
+
 fn read_http_message(
     stream: &mut TcpStream,
     max_body: usize,
@@ -87,22 +116,42 @@ fn read_http_message(
     };
     let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| "invalid_header")?;
     let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse::<usize>().ok();
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                if v.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                } else {
+                    return Err("unsupported_transfer_encoding");
+                }
+            }
         }
     }
     let mut body = buf[header_end..].to_vec();
-    if let Some(len) = content_length {
+    if is_chunked {
+        let raw_cap = max_body.saturating_add(16_384);
+        while body.len() <= raw_cap {
+            if body.windows(5).any(|w| w == b"0\r\n\r\n") {
+                break;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => return Err("io_read"),
+            }
+        }
+        body = decode_chunked(&body, max_body)?;
+    } else if let Some(len) = content_length {
         if len > max_body {
             return Err("byte_limit");
         }
         while body.len() < len {
             let n = stream.read(&mut chunk).map_err(|_| "io_read")?;
             if n == 0 {
-                break;
+                return Err("truncated_body");
             }
             body.extend_from_slice(&chunk[..n]);
         }
