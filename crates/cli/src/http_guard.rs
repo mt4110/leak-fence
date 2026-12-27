@@ -15,7 +15,14 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn current_utc_day() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
 
 #[derive(Default)]
 struct GuardMetrics {
@@ -25,9 +32,21 @@ struct GuardMetrics {
     blocked_by_reason: BTreeMap<String, u64>,
     upstream_sensitive_bytes_intercepted: u64,
     downstream_leaked_bytes: u64,
+    quota_utc_day: u64,
     quota_records_used: u64,
     quota_bytes_used: u64,
     latencies_ms: Vec<f64>,
+}
+
+impl GuardMetrics {
+    fn maybe_reset_utc_day(&mut self) {
+        let today = current_utc_day();
+        if self.quota_utc_day != today {
+            self.quota_utc_day = today;
+            self.quota_records_used = 0;
+            self.quota_bytes_used = 0;
+        }
+    }
 }
 
 fn write_http_response(
@@ -103,18 +122,55 @@ fn read_http_message(
     Ok((head.to_string(), body))
 }
 
-fn forward_to_upstream(upstream: &str, request_head: &str) -> Result<Vec<u8>, &'static str> {
-    let first_line = request_head.lines().next().ok_or("bad_request")?;
+fn forward_to_upstream(
+    upstream: &str,
+    request_head: &str,
+    request_body: &[u8],
+) -> Result<(u16, String, Vec<u8>), &'static str> {
+    let mut lines = request_head.lines();
+    let first_line = lines.next().ok_or("bad_request")?;
     let mut parts = first_line.split_whitespace();
     let method = parts.next().ok_or("bad_request")?;
     let path = parts.next().ok_or("bad_request")?;
     let mut up = TcpStream::connect(upstream).map_err(|_| "upstream_connect")?;
     let _ = up.set_write_timeout(Some(Duration::from_secs(5)));
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "host"
+                || kl == "connection"
+                || kl == "content-length"
+                || kl == "transfer-encoding"
+            {
+                continue;
+            }
+            req.push_str(line);
+            req.push_str("\r\n");
+        }
+    }
+    if !request_body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", request_body.len()));
+    }
+    req.push_str("\r\n");
     up.write_all(req.as_bytes()).map_err(|_| "upstream_write")?;
+    if !request_body.is_empty() {
+        up.write_all(request_body).map_err(|_| "upstream_write")?;
+    }
     up.flush().map_err(|_| "upstream_write")?;
-    let (_resp_head, body) = read_http_message(&mut up, MAX_BODY_BYTES, false)?;
-    Ok(body)
+    let (resp_head, body) = read_http_message(&mut up, MAX_BODY_BYTES, false)?;
+    let status_line = resp_head.lines().next().ok_or("bad_upstream_status")?;
+    let mut sp = status_line.splitn(3, ' ');
+    let _ver = sp.next().ok_or("bad_upstream_status")?;
+    let status = sp
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("bad_upstream_status")?;
+    let reason = sp.next().unwrap_or("OK").to_string();
+    Ok((status, reason, body))
 }
 
 fn handle_client(
@@ -125,7 +181,7 @@ fn handle_client(
     metrics: &Arc<Mutex<GuardMetrics>>,
 ) {
     let started = Instant::now();
-    let (req_head, _req_body) = match read_http_message(&mut client, 65_536, true) {
+    let (req_head, req_body) = match read_http_message(&mut client, 65_536, true) {
         Ok(v) => v,
         Err(_) => {
             let _ = write_http_response(
@@ -138,21 +194,40 @@ fn handle_client(
         }
     };
 
-    let upstream_body = match forward_to_upstream(upstream, &req_head) {
-        Ok(b) => b,
-        Err(reason) => {
-            if let Ok(mut m) = metrics.lock() {
-                m.requests_total += 1;
-                m.blocked_count += 1;
-                *m.blocked_by_reason.entry(reason.to_string()).or_default() += 1;
-                m.latencies_ms
-                    .push(started.elapsed().as_secs_f64() * 1000.0);
+    let (up_status, up_reason, upstream_body) =
+        match forward_to_upstream(upstream, &req_head, &req_body) {
+            Ok(v) => v,
+            Err(reason) => {
+                if let Ok(mut m) = metrics.lock() {
+                    m.requests_total += 1;
+                    m.blocked_count += 1;
+                    *m.blocked_by_reason.entry(reason.to_string()).or_default() += 1;
+                    m.latencies_ms
+                        .push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                let payload = format!(r#"{{"error":"{reason}"}}"#);
+                let _ = write_http_response(&mut client, 502, "Bad Gateway", payload.as_bytes());
+                return;
             }
-            let payload = format!(r#"{{"error":"{reason}"}}"#);
-            let _ = write_http_response(&mut client, 502, "Bad Gateway", payload.as_bytes());
-            return;
+        };
+
+    if !(200..300).contains(&up_status) {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut m) = metrics.lock() {
+            m.requests_total += 1;
+            m.blocked_count += 1;
+            *m.blocked_by_reason
+                .entry(format!("upstream_status_{up_status}"))
+                .or_default() += 1;
+            m.upstream_sensitive_bytes_intercepted = m
+                .upstream_sensitive_bytes_intercepted
+                .saturating_add(upstream_body.len() as u64);
+            m.latencies_ms.push(elapsed_ms);
         }
-    };
+        let payload = format!(r#"{{"error":"upstream_status_{up_status}"}}"#);
+        let _ = write_http_response(&mut client, up_status, &up_reason, payload.as_bytes());
+        return;
+    }
 
     let decision = inspect(&upstream_body, policy, context);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -160,6 +235,7 @@ fn handle_client(
     match decision {
         Ok(cost) => {
             let mut m = metrics.lock().expect("metrics lock");
+            m.maybe_reset_utc_day();
             m.requests_total += 1;
             let next_records = m.quota_records_used.saturating_add(cost.records);
             let next_bytes = m.quota_bytes_used.saturating_add(cost.bytes);
@@ -204,7 +280,7 @@ fn handle_client(
             m.allowed_count += 1;
             m.latencies_ms.push(elapsed_ms);
             drop(m);
-            let _ = write_http_response(&mut client, 200, "OK", &upstream_body);
+            let _ = write_http_response(&mut client, up_status, &up_reason, &upstream_body);
         }
         Err(reason) => {
             let code = reason.code();
