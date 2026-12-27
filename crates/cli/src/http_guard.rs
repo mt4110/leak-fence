@@ -55,24 +55,31 @@ fn write_http_response_with_headers(
     reason: &str,
     extra_headers: &[(String, String)],
     body: &[u8],
+    omit_body: bool,
 ) -> io::Result<()> {
     let mut header = format!("HTTP/1.1 {status} {reason}\r\n");
     let mut has_content_type = false;
+    let mut has_content_length = false;
     for (k, v) in extra_headers {
         if k.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
         }
         header.push_str(&format!("{k}: {v}\r\n"));
     }
     if !has_content_type {
         header.push_str("Content-Type: application/json\r\n");
     }
-    header.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    ));
+    if !has_content_length {
+        header.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    header.push_str("Connection: close\r\n\r\n");
     stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
+    if !omit_body {
+        stream.write_all(body)?;
+    }
     stream.flush()
 }
 
@@ -82,7 +89,7 @@ fn write_http_response(
     reason: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    write_http_response_with_headers(stream, status, reason, &[], body)
+    write_http_response_with_headers(stream, status, reason, &[], body, false)
 }
 
 fn read_chunked_body(
@@ -170,6 +177,7 @@ fn read_http_message_from_buf(
     buf: &mut Vec<u8>,
     max_body: usize,
     is_request: bool,
+    bodyless_response: bool,
 ) -> Result<(String, Vec<u8>), &'static str> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut chunk = [0u8; 4096];
@@ -198,14 +206,19 @@ fn read_http_message_from_buf(
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|s| s.parse::<u16>().ok())
             .ok_or("bad_upstream_status")?;
-        // 1xx informational responses (except 101 Switching Protocols), 204, and 304 have no body.
-        if ((100..200).contains(&status) && status != 101) || status == 204 || status == 304 {
+        // HEAD responses, 1xx informational responses (except 101), 204, and 304 have no body.
+        if bodyless_response
+            || ((100..200).contains(&status) && status != 101)
+            || status == 204
+            || status == 304
+        {
             return Ok((head, Vec::new()));
         }
     }
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut expect_header: Option<String> = None;
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
@@ -216,8 +229,21 @@ fn read_http_message_from_buf(
                 } else {
                     return Err("unsupported_transfer_encoding");
                 }
+            } else if is_request && k.trim().eq_ignore_ascii_case("expect") {
+                expect_header = Some(v.trim().to_string());
             }
         }
+    }
+    if let Some(exp) = expect_header {
+        if !exp.eq_ignore_ascii_case("100-continue")
+            || content_length.is_some_and(|len| len > max_body)
+        {
+            return Err("expectation_failed");
+        }
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .and_then(|_| stream.flush())
+            .map_err(|_| "io_write")?;
     }
     let mut body = std::mem::take(buf);
     if is_chunked {
@@ -255,7 +281,7 @@ fn read_http_message(
     is_request: bool,
 ) -> Result<(String, Vec<u8>), &'static str> {
     let mut buf = Vec::with_capacity(4096);
-    read_http_message_from_buf(stream, &mut buf, max_body, is_request)
+    read_http_message_from_buf(stream, &mut buf, max_body, is_request, false)
 }
 
 fn strip_representation_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -293,6 +319,7 @@ fn forward_to_upstream(
     let mut parts = first_line.split_whitespace();
     let method = parts.next().ok_or("bad_request")?;
     let path = parts.next().ok_or("bad_request")?;
+    let is_head = method.eq_ignore_ascii_case("HEAD");
     let mut up = TcpStream::connect(upstream).map_err(|_| "upstream_connect")?;
     let _ = up.set_write_timeout(Some(Duration::from_secs(5)));
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n");
@@ -306,6 +333,7 @@ fn forward_to_upstream(
                 || kl == "connection"
                 || kl == "content-length"
                 || kl == "transfer-encoding"
+                || kl == "expect"
             {
                 continue;
             }
@@ -326,7 +354,7 @@ fn forward_to_upstream(
     let mut info_count = 0usize;
     let (resp_head, body, status, reason) = loop {
         let (resp_head, body) =
-            read_http_message_from_buf(&mut up, &mut read_buf, MAX_BODY_BYTES, false)?;
+            read_http_message_from_buf(&mut up, &mut read_buf, MAX_BODY_BYTES, false, is_head)?;
         let status_line = resp_head.lines().next().ok_or("bad_upstream_status")?;
         let mut sp = status_line.splitn(3, ' ');
         let _ver = sp.next().ok_or("bad_upstream_status")?;
@@ -362,8 +390,8 @@ fn forward_to_upstream(
                     | "trailer"
                     | "transfer-encoding"
                     | "upgrade"
-                    | "content-length"
-            ) {
+            ) || (kl == "content-length" && !is_head)
+            {
                 continue;
             }
             forward_headers.push((k.trim().to_string(), v.trim().to_string()));
@@ -382,6 +410,15 @@ fn handle_client(
     let started = Instant::now();
     let (req_head, req_body) = match read_http_message(&mut client, 65_536, true) {
         Ok(v) => v,
+        Err("expectation_failed") => {
+            let _ = write_http_response(
+                &mut client,
+                417,
+                "Expectation Failed",
+                br#"{"error":"expectation_failed"}"#,
+            );
+            return;
+        }
         Err(_) => {
             let _ = write_http_response(
                 &mut client,
@@ -392,6 +429,11 @@ fn handle_client(
             return;
         }
     };
+    let is_head = req_head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
 
     let (up_status, up_reason, up_headers, upstream_body) =
         match forward_to_upstream(upstream, &req_head, &req_body) {
@@ -405,7 +447,14 @@ fn handle_client(
                         .push(started.elapsed().as_secs_f64() * 1000.0);
                 }
                 let payload = format!(r#"{{"error":"{reason}"}}"#);
-                let _ = write_http_response(&mut client, 502, "Bad Gateway", payload.as_bytes());
+                let _ = write_http_response_with_headers(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &[],
+                    payload.as_bytes(),
+                    is_head,
+                );
                 return;
             }
         };
@@ -424,13 +473,36 @@ fn handle_client(
             m.latencies_ms.push(elapsed_ms);
         }
         let payload = format!(r#"{{"error":"upstream_status_{up_status}"}}"#);
-        let safe_headers = strip_representation_headers(&up_headers);
+        let safe_headers: Vec<(String, String)> = strip_representation_headers(&up_headers)
+            .into_iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("content-length"))
+            .collect();
         let _ = write_http_response_with_headers(
             &mut client,
             up_status,
             &up_reason,
             &safe_headers,
             payload.as_bytes(),
+            is_head,
+        );
+        return;
+    }
+
+    if is_head {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut m) = metrics.lock() {
+            m.maybe_reset_utc_day();
+            m.requests_total += 1;
+            m.allowed_count += 1;
+            m.latencies_ms.push(elapsed_ms);
+        }
+        let _ = write_http_response_with_headers(
+            &mut client,
+            up_status,
+            &up_reason,
+            &up_headers,
+            &[],
+            true,
         );
         return;
     }
@@ -492,6 +564,7 @@ fn handle_client(
                 &up_reason,
                 &up_headers,
                 &upstream_body,
+                false,
             );
         }
         Err(reason) => {
