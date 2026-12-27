@@ -69,10 +69,10 @@ fn write_http_response_with_headers(
         }
         header.push_str(&format!("{k}: {v}\r\n"));
     }
-    if !has_content_type {
+    if !has_content_type && status != 204 && status != 304 {
         header.push_str("Content-Type: application/json\r\n");
     }
-    if !has_content_length {
+    if !has_content_length && status != 204 && status != 304 {
         header.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     header.push_str("Connection: close\r\n\r\n");
@@ -461,6 +461,23 @@ fn handle_client(
 
     if !(200..300).contains(&up_status) {
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if up_status == 304 {
+            if let Ok(mut m) = metrics.lock() {
+                m.maybe_reset_utc_day();
+                m.requests_total += 1;
+                m.allowed_count += 1;
+                m.latencies_ms.push(elapsed_ms);
+            }
+            let _ = write_http_response_with_headers(
+                &mut client,
+                up_status,
+                &up_reason,
+                &up_headers,
+                &[],
+                true,
+            );
+            return;
+        }
         if let Ok(mut m) = metrics.lock() {
             m.requests_total += 1;
             m.blocked_count += 1;
@@ -488,7 +505,7 @@ fn handle_client(
         return;
     }
 
-    if is_head {
+    if is_head || up_status == 204 {
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let Ok(mut m) = metrics.lock() {
             m.maybe_reset_utc_day();
