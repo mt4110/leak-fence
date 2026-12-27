@@ -92,10 +92,21 @@ fn write_http_response(
     write_http_response_with_headers(stream, status, reason, &[], body, false)
 }
 
+fn set_remaining_read_timeout(stream: &TcpStream, deadline: Instant) -> Result<(), &'static str> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err("read_timeout");
+    }
+    let rem = deadline.saturating_duration_since(now);
+    let _ = stream.set_read_timeout(Some(rem));
+    Ok(())
+}
+
 fn read_chunked_body(
     stream: &mut TcpStream,
     mut buf: Vec<u8>,
     max_body: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -107,12 +118,14 @@ fn read_chunked_body(
         buf: &mut Vec<u8>,
         needed: usize,
         raw_cap: usize,
+        deadline: Instant,
     ) -> Result<(), &'static str> {
         let mut local_tmp = [0u8; 4096];
         while buf.len() < needed {
             if buf.len() > raw_cap {
                 return Err("byte_limit");
             }
+            set_remaining_read_timeout(stream, deadline)?;
             let n = stream.read(&mut local_tmp).map_err(|_| "io_read")?;
             if n == 0 {
                 return Err("truncated_chunked");
@@ -130,6 +143,7 @@ fn read_chunked_body(
             if buf.len() > raw_cap {
                 return Err("byte_limit");
             }
+            set_remaining_read_timeout(stream, deadline)?;
             let n = stream.read(&mut tmp).map_err(|_| "io_read")?;
             if n == 0 {
                 return Err("truncated_chunked");
@@ -153,6 +167,7 @@ fn read_chunked_body(
                 if buf.len() > raw_cap {
                     return Err("byte_limit");
                 }
+                set_remaining_read_timeout(stream, deadline)?;
                 let n = stream.read(&mut tmp).map_err(|_| "io_read")?;
                 if n == 0 {
                     return Err("truncated_chunked");
@@ -163,7 +178,13 @@ fn read_chunked_body(
         if out.len().saturating_add(chunk_len) > max_body {
             return Err("byte_limit");
         }
-        ensure_bytes(stream, &mut buf, pos.saturating_add(chunk_len + 2), raw_cap)?;
+        ensure_bytes(
+            stream,
+            &mut buf,
+            pos.saturating_add(chunk_len + 2),
+            raw_cap,
+            deadline,
+        )?;
         out.extend_from_slice(&buf[pos..pos + chunk_len]);
         if &buf[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
             return Err("invalid_chunked");
@@ -178,8 +199,8 @@ fn read_http_message_from_buf(
     max_body: usize,
     is_request: bool,
     bodyless_response: bool,
+    deadline: Instant,
 ) -> Result<(String, Vec<u8>), &'static str> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -188,6 +209,7 @@ fn read_http_message_from_buf(
         if buf.len() > 32_768 {
             return Err("header_too_large");
         }
+        set_remaining_read_timeout(stream, deadline)?;
         let n = stream.read(&mut chunk).map_err(|_| "io_read")?;
         if n == 0 {
             return Err("eof");
@@ -247,12 +269,13 @@ fn read_http_message_from_buf(
     }
     let mut body = std::mem::take(buf);
     if is_chunked {
-        body = read_chunked_body(stream, body, max_body)?;
+        body = read_chunked_body(stream, body, max_body, deadline)?;
     } else if let Some(len) = content_length {
         if len > max_body {
             return Err("byte_limit");
         }
         while body.len() < len {
+            set_remaining_read_timeout(stream, deadline)?;
             let n = stream.read(&mut chunk).map_err(|_| "io_read")?;
             if n == 0 {
                 return Err("truncated_body");
@@ -262,6 +285,7 @@ fn read_http_message_from_buf(
         body.truncate(len);
     } else if !is_request {
         while body.len() <= max_body {
+            set_remaining_read_timeout(stream, deadline)?;
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
@@ -281,7 +305,8 @@ fn read_http_message(
     is_request: bool,
 ) -> Result<(String, Vec<u8>), &'static str> {
     let mut buf = Vec::with_capacity(4096);
-    read_http_message_from_buf(stream, &mut buf, max_body, is_request, false)
+    let deadline = Instant::now() + Duration::from_secs(5);
+    read_http_message_from_buf(stream, &mut buf, max_body, is_request, false, deadline)
 }
 
 fn strip_representation_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -323,25 +348,25 @@ fn forward_to_upstream(
     let mut up = TcpStream::connect(upstream).map_err(|_| "upstream_connect")?;
     let _ = up.set_write_timeout(Some(Duration::from_secs(5)));
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n");
+    let mut had_body_framing = false;
     for line in lines {
         if line.is_empty() {
             continue;
         }
         if let Some((k, _)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
-            if kl == "host"
-                || kl == "connection"
-                || kl == "content-length"
-                || kl == "transfer-encoding"
-                || kl == "expect"
-            {
+            if kl == "content-length" || kl == "transfer-encoding" {
+                had_body_framing = true;
+                continue;
+            }
+            if kl == "host" || kl == "connection" || kl == "expect" {
                 continue;
             }
             req.push_str(line);
             req.push_str("\r\n");
         }
     }
-    if !request_body.is_empty() {
+    if !request_body.is_empty() || had_body_framing {
         req.push_str(&format!("Content-Length: {}\r\n", request_body.len()));
     }
     req.push_str("\r\n");
@@ -351,10 +376,17 @@ fn forward_to_upstream(
     }
     up.flush().map_err(|_| "upstream_write")?;
     let mut read_buf = Vec::with_capacity(4096);
+    let resp_deadline = Instant::now() + Duration::from_secs(5);
     let mut info_count = 0usize;
     let (resp_head, body, status, reason) = loop {
-        let (resp_head, body) =
-            read_http_message_from_buf(&mut up, &mut read_buf, MAX_BODY_BYTES, false, is_head)?;
+        let (resp_head, body) = read_http_message_from_buf(
+            &mut up,
+            &mut read_buf,
+            MAX_BODY_BYTES,
+            false,
+            is_head,
+            resp_deadline,
+        )?;
         let status_line = resp_head.lines().next().ok_or("bad_upstream_status")?;
         let mut sp = status_line.splitn(3, ' ');
         let _ver = sp.next().ok_or("bad_upstream_status")?;
