@@ -165,28 +165,45 @@ fn read_chunked_body(
     }
 }
 
-fn read_http_message(
+fn read_http_message_from_buf(
     stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
     max_body: usize,
     is_request: bool,
 ) -> Result<(String, Vec<u8>), &'static str> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
-        let n = stream.read(&mut chunk).map_err(|_| "io_read")?;
-        if n == 0 {
-            return Err("eof");
-        }
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
         if buf.len() > 32_768 {
             return Err("header_too_large");
         }
+        let n = stream.read(&mut chunk).map_err(|_| "io_read")?;
+        if n == 0 {
+            return Err("eof");
+        }
+        buf.extend_from_slice(&chunk[..n]);
     };
-    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| "invalid_header")?;
+    let head = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| "invalid_header")?
+        .to_string();
+    buf.drain(..header_end);
+
+    if !is_request {
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or("bad_upstream_status")?;
+        // 1xx informational responses (except 101 Switching Protocols), 204, and 304 have no body.
+        if ((100..200).contains(&status) && status != 101) || status == 204 || status == 304 {
+            return Ok((head, Vec::new()));
+        }
+    }
+
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     for line in head.lines().skip(1) {
@@ -202,7 +219,7 @@ fn read_http_message(
             }
         }
     }
-    let mut body = buf[header_end..].to_vec();
+    let mut body = std::mem::take(buf);
     if is_chunked {
         body = read_chunked_body(stream, body, max_body)?;
     } else if let Some(len) = content_length {
@@ -229,7 +246,39 @@ fn read_http_message(
             return Err("byte_limit");
         }
     }
-    Ok((head.to_string(), body))
+    Ok((head, body))
+}
+
+fn read_http_message(
+    stream: &mut TcpStream,
+    max_body: usize,
+    is_request: bool,
+) -> Result<(String, Vec<u8>), &'static str> {
+    let mut buf = Vec::with_capacity(4096);
+    read_http_message_from_buf(stream, &mut buf, max_body, is_request)
+}
+
+fn strip_representation_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "content-encoding"
+                    | "content-type"
+                    | "content-language"
+                    | "content-location"
+                    | "content-md5"
+                    | "content-range"
+                    | "content-digest"
+                    | "repr-digest"
+                    | "digest"
+                    | "etag"
+                    | "last-modified"
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 type UpstreamResponse = (u16, String, Vec<(String, String)>, Vec<u8>);
@@ -273,16 +322,29 @@ fn forward_to_upstream(
         up.write_all(request_body).map_err(|_| "upstream_write")?;
     }
     up.flush().map_err(|_| "upstream_write")?;
-    let (resp_head, body) = read_http_message(&mut up, MAX_BODY_BYTES, false)?;
-    let mut resp_lines = resp_head.lines();
-    let status_line = resp_lines.next().ok_or("bad_upstream_status")?;
-    let mut sp = status_line.splitn(3, ' ');
-    let _ver = sp.next().ok_or("bad_upstream_status")?;
-    let status = sp
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or("bad_upstream_status")?;
-    let reason = sp.next().unwrap_or("OK").to_string();
+    let mut read_buf = Vec::with_capacity(4096);
+    let mut info_count = 0usize;
+    let (resp_head, body, status, reason) = loop {
+        let (resp_head, body) =
+            read_http_message_from_buf(&mut up, &mut read_buf, MAX_BODY_BYTES, false)?;
+        let status_line = resp_head.lines().next().ok_or("bad_upstream_status")?;
+        let mut sp = status_line.splitn(3, ' ');
+        let _ver = sp.next().ok_or("bad_upstream_status")?;
+        let status = sp
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or("bad_upstream_status")?;
+        let reason = sp.next().unwrap_or("OK").to_string();
+        if (100..200).contains(&status) && status != 101 {
+            info_count += 1;
+            if info_count > 8 {
+                return Err("too_many_informational_responses");
+            }
+            continue;
+        }
+        break (resp_head, body, status, reason);
+    };
+    let resp_lines = resp_head.lines().skip(1);
     let mut forward_headers = Vec::new();
     for line in resp_lines {
         if line.is_empty() {
@@ -362,11 +424,12 @@ fn handle_client(
             m.latencies_ms.push(elapsed_ms);
         }
         let payload = format!(r#"{{"error":"upstream_status_{up_status}"}}"#);
+        let safe_headers = strip_representation_headers(&up_headers);
         let _ = write_http_response_with_headers(
             &mut client,
             up_status,
             &up_reason,
-            &up_headers,
+            &safe_headers,
             payload.as_bytes(),
         );
         return;
