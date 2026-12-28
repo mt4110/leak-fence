@@ -5,7 +5,10 @@
 //! mass-scraping quota overruns are enforced Fail-Closed on real HTTP traffic
 //! with quantitative primary evidence JSON.
 
-use leak_fence_core::{Context, MAX_BODY_BYTES, Policy, inspect};
+use leak_fence_core::{
+    Context, MAX_BODY_BYTES, Policy, charge_daily_budget, inspect, merge_content_length,
+    parse_chunk_size_hex, validate_http_framing,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -152,8 +155,7 @@ fn read_chunked_body(
         };
         let size_line =
             std::str::from_utf8(&buf[pos..pos + crlf_rel]).map_err(|_| "invalid_chunked")?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| "invalid_chunked")?;
+        let chunk_len = parse_chunk_size_hex(size_line, max_body)?;
         pos += crlf_rel + 2;
         if chunk_len == 0 {
             // Drain trailer block until terminating CRLF
@@ -244,7 +246,7 @@ fn read_http_message_from_buf(
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().ok();
+                content_length = Some(merge_content_length(content_length, v)?);
             } else if k.trim().eq_ignore_ascii_case("transfer-encoding") {
                 if v.to_ascii_lowercase().contains("chunked") {
                     is_chunked = true;
@@ -256,6 +258,7 @@ fn read_http_message_from_buf(
             }
         }
     }
+    let content_length = validate_http_framing(content_length, is_chunked, max_body)?;
     if let Some(exp) = expect_header {
         if !exp.eq_ignore_ascii_case("100-continue")
             || content_length.is_some_and(|len| len > max_body)
@@ -569,44 +572,32 @@ fn handle_client(
             let mut m = metrics.lock().expect("metrics lock");
             m.maybe_reset_utc_day();
             m.requests_total += 1;
-            let next_records = m.quota_records_used.saturating_add(cost.records);
-            let next_bytes = m.quota_bytes_used.saturating_add(cost.bytes);
-            if next_records > policy.daily_records {
-                m.blocked_count += 1;
-                *m.blocked_by_reason
-                    .entry("daily_records_exceeded".to_string())
-                    .or_default() += 1;
-                m.upstream_sensitive_bytes_intercepted = m
-                    .upstream_sensitive_bytes_intercepted
-                    .saturating_add(upstream_body.len() as u64);
-                m.latencies_ms.push(elapsed_ms);
-                drop(m);
-                let _ = write_http_response(
-                    &mut client,
-                    429,
-                    "Too Many Requests",
-                    br#"{"error":"daily_records_exceeded"}"#,
-                );
-                return;
-            }
-            if next_bytes > policy.daily_bytes {
-                m.blocked_count += 1;
-                *m.blocked_by_reason
-                    .entry("daily_bytes_exceeded".to_string())
-                    .or_default() += 1;
-                m.upstream_sensitive_bytes_intercepted = m
-                    .upstream_sensitive_bytes_intercepted
-                    .saturating_add(upstream_body.len() as u64);
-                m.latencies_ms.push(elapsed_ms);
-                drop(m);
-                let _ = write_http_response(
-                    &mut client,
-                    429,
-                    "Too Many Requests",
-                    br#"{"error":"daily_bytes_exceeded"}"#,
-                );
-                return;
-            }
+            let (next_records, next_bytes) = match charge_daily_budget(
+                m.quota_records_used,
+                m.quota_bytes_used,
+                cost,
+                policy.daily_records,
+                policy.daily_bytes,
+            ) {
+                Ok(next) => next,
+                Err(reason) => {
+                    m.blocked_count += 1;
+                    *m.blocked_by_reason.entry(reason.to_string()).or_default() += 1;
+                    m.upstream_sensitive_bytes_intercepted = m
+                        .upstream_sensitive_bytes_intercepted
+                        .saturating_add(upstream_body.len() as u64);
+                    m.latencies_ms.push(elapsed_ms);
+                    drop(m);
+                    let payload = format!(r#"{{"error":"{reason}"}}"#);
+                    let _ = write_http_response(
+                        &mut client,
+                        429,
+                        "Too Many Requests",
+                        payload.as_bytes(),
+                    );
+                    return;
+                }
+            };
             m.quota_records_used = next_records;
             m.quota_bytes_used = next_bytes;
             m.allowed_count += 1;
