@@ -1,12 +1,13 @@
 //! Production-direct Kani formal verification harnesses for `leak-fence-core`.
 
 use super::{
-    Cost, Denied, MAX_BODY_BYTES, MAX_RECORDS, charge_daily_budget, check_authority_boundary,
-    check_body_size_cap, merge_content_length, parse_chunk_size_hex, parse_content_length,
-    valid_id, validate_http_framing,
+    Cost, Denied, MAX_BODY_BYTES, MAX_RECORDS, charge_daily_budget, check_authority_boundary_bytes,
+    check_body_size_cap, merge_content_length_bytes, parse_chunk_size_hex_bytes,
+    parse_content_length_bytes, valid_id_bytes, validate_http_framing,
 };
 
 #[kani::proof]
+#[kani::unwind(35)]
 fn kani_content_length_strict_parsing_and_smuggling_rejection() {
     let raw: [u8; 8] = kani::any();
     let len: usize = kani::any();
@@ -16,9 +17,9 @@ fn kani_content_length_strict_parsing_and_smuggling_rejection() {
         kani::assume(raw[i].is_ascii());
         i += 1;
     }
-    let s = core::str::from_utf8(&raw[..len]).unwrap();
+    let slice = &raw[..len];
 
-    let parsed = parse_content_length(s);
+    let parsed = parse_content_length_bytes(slice);
     if len == 0 {
         assert!(parsed.is_err());
     }
@@ -36,8 +37,8 @@ fn kani_content_length_strict_parsing_and_smuggling_rejection() {
         }
         assert!(saw_digit);
         // Duplicate Content-Length header must always be rejected (CL-CL smuggling).
-        assert!(merge_content_length(Some(v), s).is_err());
-        assert!(merge_content_length(None, s) == Ok(v));
+        assert!(merge_content_length_bytes(Some(v), slice).is_err());
+        assert!(matches!(merge_content_length_bytes(None, slice), Ok(x) if x == v));
     }
 
     // CL-TE smuggling and body-limit framing checks.
@@ -51,17 +52,18 @@ fn kani_content_length_strict_parsing_and_smuggling_rejection() {
         if n > max_body {
             assert!(framing.is_err());
         } else {
-            assert!(framing == Ok(Some(n)));
+            assert!(matches!(framing, Ok(Some(x)) if x == n));
         }
     } else {
-        assert!(framing == Ok(None));
+        assert!(matches!(framing, Ok(None)));
     }
 
-    // Overflowing Content-Length string (> usize::MAX) must be rejected.
-    assert!(parse_content_length("999999999999999999999999999999").is_err());
+    // Overflowing Content-Length (> usize::MAX) must be rejected.
+    assert!(parse_content_length_bytes(b"999999999999999999999999999999").is_err());
 }
 
 #[kani::proof]
+#[kani::unwind(24)]
 fn kani_chunk_size_hex_bounds_and_overflow_rejection() {
     let raw: [u8; 8] = kani::any();
     let len: usize = kani::any();
@@ -72,9 +74,9 @@ fn kani_chunk_size_hex_bounds_and_overflow_rejection() {
         i += 1;
     }
     let max_body: usize = kani::any();
-    let s = core::str::from_utf8(&raw[..len]).unwrap();
+    let slice = &raw[..len];
 
-    let res = parse_chunk_size_hex(s, max_body);
+    let res = parse_chunk_size_hex_bytes(slice, max_body);
     if len == 0 {
         assert!(res.is_err());
     }
@@ -96,7 +98,7 @@ fn kani_chunk_size_hex_bounds_and_overflow_rejection() {
     }
 
     // Overflowing hex chunk size (> usize::MAX) must always fail closed.
-    assert!(parse_chunk_size_hex("fffffffffffffffff", MAX_BODY_BYTES).is_err());
+    assert!(parse_chunk_size_hex_bytes(b"fffffffffffffffff", MAX_BODY_BYTES).is_err());
 }
 
 #[kani::proof]
@@ -119,7 +121,7 @@ fn kani_daily_budget_accounting_no_wrap_or_overrun() {
 
     match (expected_rec, expected_bytes) {
         (Some(nr), Some(nb)) if nr <= daily_records && nb <= daily_bytes => {
-            assert!(res == Ok((nr, nb)));
+            assert!(matches!(res, Ok((r, b)) if r == nr && b == nb));
             assert!(nr >= used_records);
             assert!(nb >= used_bytes);
         }
@@ -130,6 +132,7 @@ fn kani_daily_budget_accounting_no_wrap_or_overrun() {
 }
 
 #[kani::proof]
+#[kani::unwind(132)]
 fn kani_valid_id_rejects_control_empty_and_oversized() {
     let raw: [u8; 8] = kani::any();
     let len: usize = kani::any();
@@ -143,8 +146,7 @@ fn kani_valid_id_rejects_control_empty_and_oversized() {
         }
         i += 1;
     }
-    let s = core::str::from_utf8(&raw[..len]).unwrap();
-    let ok = valid_id(s);
+    let ok = valid_id_bytes(&raw[..len]);
 
     if len == 0 || has_control {
         assert!(!ok);
@@ -155,12 +157,13 @@ fn kani_valid_id_rejects_control_empty_and_oversized() {
     // Explicit boundary check at the 128-byte cap (including CRLF rejection).
     let max_ok = [b'a'; 128];
     let too_long = [b'a'; 129];
-    assert!(valid_id(core::str::from_utf8(&max_ok).unwrap()));
-    assert!(!valid_id(core::str::from_utf8(&too_long).unwrap()));
-    assert!(!valid_id("acme\r\nX-Injected: 1"));
+    assert!(valid_id_bytes(&max_ok));
+    assert!(!valid_id_bytes(&too_long));
+    assert!(!valid_id_bytes(b"acme\r\nX-Injected: 1"));
 }
 
 #[kani::proof]
+#[kani::unwind(10)]
 fn kani_authority_boundary_fail_closed() {
     let p_buf: [u8; 4] = kani::any();
     let p_len: usize = kani::any();
@@ -170,7 +173,7 @@ fn kani_authority_boundary_fail_closed() {
         kani::assume(p_buf[i].is_ascii());
         i += 1;
     }
-    let principal = core::str::from_utf8(&p_buf[..p_len]).unwrap();
+    let principal = &p_buf[..p_len];
 
     let t_buf: [u8; 4] = kani::any();
     let t_len: usize = kani::any();
@@ -180,20 +183,22 @@ fn kani_authority_boundary_fail_closed() {
         kani::assume(t_buf[j].is_ascii());
         j += 1;
     }
-    let tenant = core::str::from_utf8(&t_buf[..t_len]).unwrap();
+    let tenant = &t_buf[..t_len];
 
     let perm_matches: bool = kani::any();
-    let ctx_perm = if perm_matches { "read" } else { "write" };
+    let ctx_perm: &[u8] = if perm_matches { b"read" } else { b"write" };
     let record_count: usize = kani::any();
 
-    let res = check_authority_boundary(principal, tenant, ctx_perm, "read", record_count);
-    let should_allow =
-        valid_id(principal) && valid_id(tenant) && perm_matches && record_count <= MAX_RECORDS;
+    let res = check_authority_boundary_bytes(principal, tenant, ctx_perm, b"read", record_count);
+    let should_allow = valid_id_bytes(principal)
+        && valid_id_bytes(tenant)
+        && perm_matches
+        && record_count <= MAX_RECORDS;
 
     if should_allow {
-        assert!(res == Ok(()));
+        assert!(matches!(res, Ok(())));
     } else {
-        assert!(res == Err(Denied::Unauthorized));
+        assert!(matches!(res, Err(Denied::Unauthorized)));
     }
 }
 
@@ -204,8 +209,8 @@ fn kani_body_size_cap_fail_closed() {
 
     let res = check_body_size_cap(body_len, max_bytes);
     if max_bytes == 0 || max_bytes > MAX_BODY_BYTES || body_len > max_bytes {
-        assert!(res == Err(Denied::ByteLimit));
+        assert!(matches!(res, Err(Denied::ByteLimit)));
     } else {
-        assert!(res == Ok(()));
+        assert!(matches!(res, Ok(())));
     }
 }

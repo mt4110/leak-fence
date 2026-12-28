@@ -71,15 +71,49 @@ impl Denied {
     }
 }
 
-pub fn valid_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
-/// Strict HTTP `Content-Length` parser: trims optional ASCII OWS (`' '` / `'\t'`),
+/// Pure byte-level identifier validation matching [`valid_id`] without UTF-8 re-scanning.
+/// Rejects empty values, lengths > 128, ASCII control bytes (`< 0x20`, `0x7f`),
+/// and UTF-8 C1 control sequences (`U+0080..=U+009F` = `0xC2 0x80..=0x9F`).
+pub fn valid_id_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        if b == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9f {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn valid_id(value: &str) -> bool {
+    valid_id_bytes(value.as_bytes())
+}
+
+/// Strict HTTP `Content-Length` parser over raw bytes: trims optional ASCII OWS (`' '` / `'\t'`),
 /// requires at least one ASCII digit, rejects signs/whitespace/non-digits, and
 /// fails closed on integer overflow.
-pub fn parse_content_length(raw: &str) -> Result<usize, &'static str> {
-    let bytes = raw.as_bytes();
+pub fn parse_content_length_bytes(bytes: &[u8]) -> Result<usize, &'static str> {
     let mut start = 0;
     let mut end = bytes.len();
     while start < end && matches!(bytes[start], b' ' | b'\t') {
@@ -107,14 +141,25 @@ pub fn parse_content_length(raw: &str) -> Result<usize, &'static str> {
     Ok(value)
 }
 
+pub fn parse_content_length(raw: &str) -> Result<usize, &'static str> {
+    parse_content_length_bytes(raw.as_bytes())
+}
+
 /// Fail-closed `Content-Length` header accumulator rejecting duplicate headers
 /// to prevent CL-CL HTTP request/response smuggling.
-pub fn merge_content_length(existing: Option<usize>, raw: &str) -> Result<usize, &'static str> {
-    let parsed = parse_content_length(raw)?;
+pub fn merge_content_length_bytes(
+    existing: Option<usize>,
+    bytes: &[u8],
+) -> Result<usize, &'static str> {
+    let parsed = parse_content_length_bytes(bytes)?;
     if existing.is_some() {
         return Err("duplicate_content_length");
     }
     Ok(parsed)
+}
+
+pub fn merge_content_length(existing: Option<usize>, raw: &str) -> Result<usize, &'static str> {
+    merge_content_length_bytes(existing, raw.as_bytes())
 }
 
 /// Fail-closed HTTP message framing check rejecting simultaneous
@@ -136,11 +181,10 @@ pub fn validate_http_framing(
     Ok(content_length)
 }
 
-/// Strict HTTP chunk-size line parser (RFC 9112): strips optional `;chunk-ext`,
+/// Strict HTTP chunk-size line parser (RFC 9112) over raw bytes: strips optional `;chunk-ext`,
 /// trims optional ASCII OWS, rejects empty or non-hex input, fails closed on
 /// integer overflow, and enforces `chunk_len <= max_body`.
-pub fn parse_chunk_size_hex(line: &str, max_body: usize) -> Result<usize, &'static str> {
-    let bytes = line.as_bytes();
+pub fn parse_chunk_size_hex_bytes(bytes: &[u8], max_body: usize) -> Result<usize, &'static str> {
     let mut end = 0;
     while end < bytes.len() && bytes[end] != b';' {
         end += 1;
@@ -176,6 +220,10 @@ pub fn parse_chunk_size_hex(line: &str, max_body: usize) -> Result<usize, &'stat
     Ok(value)
 }
 
+pub fn parse_chunk_size_hex(line: &str, max_body: usize) -> Result<usize, &'static str> {
+    parse_chunk_size_hex_bytes(line.as_bytes(), max_body)
+}
+
 /// Checked daily disclosure quota accounting. Never wraps on overflow and
 /// rejects any charge that would exceed `daily_records` or `daily_bytes`.
 pub fn charge_daily_budget(
@@ -196,6 +244,25 @@ pub fn charge_daily_budget(
     Ok((next_records, next_bytes))
 }
 
+/// Fail-closed authority boundary check over raw bytes on principal, tenant,
+/// permission, and authorized record count.
+pub fn check_authority_boundary_bytes(
+    principal: &[u8],
+    tenant: &[u8],
+    context_permission: &[u8],
+    policy_permission: &[u8],
+    record_count: usize,
+) -> Result<(), Denied> {
+    if !valid_id_bytes(principal)
+        || !valid_id_bytes(tenant)
+        || !bytes_eq(context_permission, policy_permission)
+        || record_count > MAX_RECORDS
+    {
+        return Err(Denied::Unauthorized);
+    }
+    Ok(())
+}
+
 /// Fail-closed authority boundary check on principal, tenant, permission, and
 /// authorized record count.
 pub fn check_authority_boundary(
@@ -205,14 +272,13 @@ pub fn check_authority_boundary(
     policy_permission: &str,
     record_count: usize,
 ) -> Result<(), Denied> {
-    if !valid_id(principal)
-        || !valid_id(tenant)
-        || context_permission != policy_permission
-        || record_count > MAX_RECORDS
-    {
-        return Err(Denied::Unauthorized);
-    }
-    Ok(())
+    check_authority_boundary_bytes(
+        principal.as_bytes(),
+        tenant.as_bytes(),
+        context_permission.as_bytes(),
+        policy_permission.as_bytes(),
+        record_count,
+    )
 }
 
 /// Fail-closed body-size cap check ensuring `1 <= max_bytes <= MAX_BODY_BYTES`
