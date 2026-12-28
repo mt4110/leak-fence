@@ -374,6 +374,14 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .as_slice()
     {
+        ["--version" | "-V"] => {
+            let text = format!("leak-fence {}\n", env!("CARGO_PKG_VERSION"));
+            if io::stdout().write_all(text.as_bytes()).is_err() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
         [] | ["help" | "--help" | "-h"] => {
             let text = "LeakFence: policy, response, and local HTTP guard checks / ローカル設定・応答・HTTPゲート検査\n\
                 leak-fence check <policies.json> [--explain]\n\
