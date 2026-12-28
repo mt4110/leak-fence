@@ -75,6 +75,155 @@ pub fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
+/// Strict HTTP `Content-Length` parser: trims optional ASCII OWS (`' '` / `'\t'`),
+/// requires at least one ASCII digit, rejects signs/whitespace/non-digits, and
+/// fails closed on integer overflow.
+pub fn parse_content_length(raw: &str) -> Result<usize, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if start == end {
+        return Err("invalid_content_length");
+    }
+    let mut value = 0usize;
+    let mut i = start;
+    while i < end {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return Err("invalid_content_length");
+        }
+        value = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as usize))
+            .ok_or("invalid_content_length")?;
+        i += 1;
+    }
+    Ok(value)
+}
+
+/// Fail-closed `Content-Length` header accumulator rejecting duplicate headers
+/// to prevent CL-CL HTTP request/response smuggling.
+pub fn merge_content_length(existing: Option<usize>, raw: &str) -> Result<usize, &'static str> {
+    let parsed = parse_content_length(raw)?;
+    if existing.is_some() {
+        return Err("duplicate_content_length");
+    }
+    Ok(parsed)
+}
+
+/// Fail-closed HTTP message framing check rejecting simultaneous
+/// `Transfer-Encoding: chunked` and `Content-Length` (CL-TE smuggling) as well as
+/// bodies exceeding `max_body`.
+pub fn validate_http_framing(
+    content_length: Option<usize>,
+    is_chunked: bool,
+    max_body: usize,
+) -> Result<Option<usize>, &'static str> {
+    if is_chunked && content_length.is_some() {
+        return Err("conflicting_framing");
+    }
+    if let Some(len) = content_length
+        && len > max_body
+    {
+        return Err("byte_limit");
+    }
+    Ok(content_length)
+}
+
+/// Strict HTTP chunk-size line parser (RFC 9112): strips optional `;chunk-ext`,
+/// trims optional ASCII OWS, rejects empty or non-hex input, fails closed on
+/// integer overflow, and enforces `chunk_len <= max_body`.
+pub fn parse_chunk_size_hex(line: &str, max_body: usize) -> Result<usize, &'static str> {
+    let bytes = line.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end] != b';' {
+        end += 1;
+    }
+    let mut start = 0;
+    while start < end && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if start == end {
+        return Err("invalid_chunked");
+    }
+    let mut value = 0usize;
+    let mut i = start;
+    while i < end {
+        let digit = match bytes[i] {
+            b'0'..=b'9' => (bytes[i] - b'0') as usize,
+            b'a'..=b'f' => (bytes[i] - b'a' + 10) as usize,
+            b'A'..=b'F' => (bytes[i] - b'A' + 10) as usize,
+            _ => return Err("invalid_chunked"),
+        };
+        value = value
+            .checked_mul(16)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or("invalid_chunked")?;
+        i += 1;
+    }
+    if value > max_body {
+        return Err("byte_limit");
+    }
+    Ok(value)
+}
+
+/// Checked daily disclosure quota accounting. Never wraps on overflow and
+/// rejects any charge that would exceed `daily_records` or `daily_bytes`.
+pub fn charge_daily_budget(
+    used_records: u64,
+    used_bytes: u64,
+    cost: Cost,
+    daily_records: u64,
+    daily_bytes: u64,
+) -> Result<(u64, u64), &'static str> {
+    let next_records = used_records
+        .checked_add(cost.records)
+        .filter(|&v| v <= daily_records)
+        .ok_or("daily_records_exceeded")?;
+    let next_bytes = used_bytes
+        .checked_add(cost.bytes)
+        .filter(|&v| v <= daily_bytes)
+        .ok_or("daily_bytes_exceeded")?;
+    Ok((next_records, next_bytes))
+}
+
+/// Fail-closed authority boundary check on principal, tenant, permission, and
+/// authorized record count.
+pub fn check_authority_boundary(
+    principal: &str,
+    tenant: &str,
+    context_permission: &str,
+    policy_permission: &str,
+    record_count: usize,
+) -> Result<(), Denied> {
+    if !valid_id(principal)
+        || !valid_id(tenant)
+        || context_permission != policy_permission
+        || record_count > MAX_RECORDS
+    {
+        return Err(Denied::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Fail-closed body-size cap check ensuring `1 <= max_bytes <= MAX_BODY_BYTES`
+/// and `body_len <= max_bytes`.
+pub fn check_body_size_cap(body_len: usize, max_bytes: usize) -> Result<(), Denied> {
+    if max_bytes == 0 || max_bytes > MAX_BODY_BYTES || body_len > max_bytes {
+        return Err(Denied::ByteLimit);
+    }
+    Ok(())
+}
+
 impl Policy {
     pub fn validate(&self) -> Result<(), Denied> {
         if ![
@@ -128,17 +277,17 @@ pub fn validate_policies(policies: &[Policy]) -> Result<(), Denied> {
 /// Never derives permission from the data being inspected.
 pub fn inspect(body: &[u8], policy: &Policy, context: &Context) -> Result<Cost, Denied> {
     policy.validate()?;
-    if !valid_id(&context.principal)
-        || !valid_id(&context.tenant)
-        || context.permission != policy.permission
-        || context.record_ids.len() > MAX_RECORDS
-        || !context.record_ids.iter().all(|id| valid_id(id))
-    {
+    check_authority_boundary(
+        &context.principal,
+        &context.tenant,
+        &context.permission,
+        &policy.permission,
+        context.record_ids.len(),
+    )?;
+    if !context.record_ids.iter().all(|id| valid_id(id)) {
         return Err(Denied::Unauthorized);
     }
-    if body.len() > policy.max_bytes {
-        return Err(Denied::ByteLimit);
-    }
+    check_body_size_cap(body.len(), policy.max_bytes)?;
     let Document(records) = serde_json::from_slice(body).map_err(|_| Denied::InvalidJson)?;
     if records.len() > policy.max_records {
         return Err(Denied::RecordLimit);
@@ -239,6 +388,9 @@ RETURNING records, bytes";
 pub const CREATE_BUDGET_SQL: &str = "CREATE TABLE IF NOT EXISTS budget (
 id INTEGER PRIMARY KEY CHECK(id = 1), day INTEGER NOT NULL,
 records INTEGER NOT NULL CHECK(records >= 0), bytes INTEGER NOT NULL CHECK(bytes >= 0))";
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests {
