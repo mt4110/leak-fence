@@ -24,7 +24,7 @@
   },
   "devDependencies": {
     "miniflare": "5.20261217.1",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "wrangler": "4.177.0"
   }
 }
